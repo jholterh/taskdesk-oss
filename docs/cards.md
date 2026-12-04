@@ -174,8 +174,8 @@ Answer cards are gone):
 
 ## 3. Inbox flow
 
-After a decision in a task (an option, a next step, a proposal, Archive, a reminder) every client stays in the task: the toast has a **Next task** button (web: →) that opens the next task that needs the person. The iPhone has
-a setting on the device, "Open the next task after a decision" (off by default), that opens it **at once** instead, and the task's row leaves Needs you at once (only the chat stays open). The call never waits (no waiting bar, no waiting for the network: the call runs behind the screen). A toast
+After a decision in a task (an option, a next step, a proposal, Archive, a reminder) every client stays in the task: the next task that needs the person opens **at once** (web, Mac app and iPhone: a setting on the device, "Open the next task after a decision", on by default). With it off the
+client stays in the task and the toast has a **Next task** button (web: →) instead, and the task's row leaves Needs you at once (only the chat stays open). The call never waits (no waiting bar, no waiting for the network: the call runs behind the screen). A toast
 says what happened ("Sent", "Archived", "Back Fri 9:35"), with **Undo** when the action has one (Archive, reminder).
 Next = the task in Needs you that waits longest (oldest `updatedAt`), not the current one. Nothing left: back to the
 list (iPhone) or stay (web), with "Nothing else needs you". A call that fails after the screen moved on shows as an
