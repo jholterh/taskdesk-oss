@@ -332,8 +332,9 @@ export function App() {
   // "Only my tasks" (⇧O, the person's own setting): no Mine / Everyone switch, always only their tasks.
   const [onlyMine, setOnlyMine] = useState(false);
   const [sameTask, setSameTask] = useState(false);
-  // "Open the next task after Archive" (this device, on by default): when a task is archived (Archive, a merge) the task
-  // in Needs you that waits longest opens at once. A task that goes on (an option, a next step, a reply) stays open.
+  // "Open the next task after Archive or a reminder" (this device, on by default): when a task is put away (Archive, a
+  // merge, a reminder) the task in Needs you that waits longest opens at once. A task that goes on (an option, a next
+  // step, a reply) stays open.
   const [autoNext, setAutoNext] = useState(() => store.get("autoNext") !== "0");
   const autoNextRef = useRef(autoNext);
   autoNextRef.current = autoNext;
@@ -745,7 +746,7 @@ export function App() {
     const on = !autoNextRef.current;
     setAutoNext(on);
     store.set("autoNext", on ? "1" : "0");
-    flash(on ? "After Archive the next task that needs you opens." : "After Archive the task stays open; → opens the next one.");
+    flash(on ? "After Archive or a reminder the next task that needs you opens." : "After Archive or a reminder the task stays open; → opens the next one.");
   }, [flash]);
 
   const toggleSameTask = useCallback(() => {
@@ -1433,12 +1434,12 @@ export function App() {
   whoRef.current = who;
   // After a decision (an option, a next step, a proposal, Archive, a reminder) the task stays open. A toast says what
   // happened, with Undo (Z) where it can be taken back and "Next task" (→) for the task in Needs you that waits longest.
-  // Only a task that is done (`archived`: Archive, a merge) moves on to that task at once, with autoNext on.
-  const decided = useCallback((from: Task, what: string, undoable: boolean, archived = false) => {
+  // Only a task that is put away (`away`: Archive, a merge, a reminder) moves on to that task at once, with autoNext on.
+  const decided = useCallback((from: Task, what: string, undoable: boolean, away = false) => {
     setLeftId(from.id);
     const now = Date.now();
     const next = upNext(filterTasks(tasksRef.current, whoRef.current).filter((t) => viewOf(t, now) === "input"), from.id);
-    if (next && archived && autoNextRef.current) {
+    if (next && away && autoNextRef.current) {
       // Straight on to the next task; Undo (Z) brings the decided one back.
       setTab("input");
       setSelected(next.id);
@@ -1477,7 +1478,7 @@ export function App() {
         return;
       }
       if (tab !== "reminders") {
-        decided(task, `Back ${whenText(until)}`, true);
+        decided(task, `Back ${whenText(until)}`, true, true);
         await mutate(task.id, patches.remind(task, until), () => api.remind(task.id, until, from)).catch((e) => flash((e as Error).message));
         return;
       }
@@ -2052,7 +2053,7 @@ export function App() {
       })),
       {
         id: "auto-next",
-        label: autoNext ? "Open the next task after Archive: off" : "Open the next task after Archive: on",
+        label: autoNext ? "Open the next task after Archive or a reminder: off" : "Open the next task after Archive or a reminder: on",
         group: "Taskdesk",
         hint: "Straight on to the next task that needs you",
         run: toggleAutoNext,
@@ -2668,7 +2669,7 @@ export function App() {
             <SetTitle title="Behavior" />
             <SetGroup>
               {inElectron && <SetSwitch label="Bring Taskdesk to the front when a task needs you" tip="On a question, Done or an error; nothing happens while Taskdesk is in front" on={bringToFront} onChange={toggleBringToFront} />}
-              <SetSwitch label="Open the next task after Archive" tip="After Archive (or a merge) the task in Needs you that waits longest opens; a task that goes on stays open; this device" on={autoNext} onChange={toggleAutoNext} />
+              <SetSwitch label="Open the next task after Archive or a reminder" tip="After Archive, a merge or a reminder the task in Needs you that waits longest opens; a task that goes on stays open; this device" on={autoNext} onChange={toggleAutoNext} />
               <SetSwitch label="Follow-ups in the same task" tip="Agents start no new task for a follow-up and propose no splits" on={sameTask} onChange={toggleSameTask} />
               {mp && <SetSwitch label="Only my tasks" keys="⇧O" tip="Hides the Mine / Everyone switch; your own setting" on={onlyMine} onChange={toggleOnlyMine} />}
               {server && (

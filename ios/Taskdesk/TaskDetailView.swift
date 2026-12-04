@@ -606,11 +606,11 @@ struct TaskDetailView: View {
     // MARK: Decisions and the inbox flow (docs/cards.md §3)
 
     /// After a decision the chat stays open: a note says what happened, with Undo when it can be taken
-    /// back and Next for the task in Needs you that waits longest. Only after Archive (`archived`), with "Open the next
-    /// task after Archive" on (Settings, this device), the screen goes on to that task (or the list) at once instead.
-    private func decided(_ text: String, archived: Bool = false, undo: (() -> Void)? = nil) {
+    /// back and Next for the task in Needs you that waits longest. Only after Archive or a reminder (`away`), with "Open
+    /// the next task after Archive or a reminder" on (Settings, this device), the screen goes on to that task (or the list) at once instead.
+    private func decided(_ text: String, away: Bool = false, undo: (() -> Void)? = nil) {
         guard let next else { return }
-        guard archived, store.autoNext else {
+        guard away, store.autoNext else {
             let n = store.nextNeedsYou(after: taskId)
             store.show(n != nil ? text : text + " · nothing else needs you", undo: undo, reopen: nil, next: n?.id, icon: "checkmark")
             return
@@ -868,7 +868,7 @@ struct TaskDetailView: View {
         guard let until else { Task { await st.run(id, "unremind") }; return }
         Task { await st.run(id, "remind", body: ["until": until]) }
         if next != nil {
-            decided("Reminder set · back \(RemindTime.text(until))") { Task { await st.run(id, "unremind") } }
+            decided("Reminder set · back \(RemindTime.text(until))", away: true) { Task { await st.run(id, "unremind") } }
             return
         }
         st.show("Reminder set · back \(RemindTime.text(until))", undoTask: id)
@@ -884,7 +884,7 @@ struct TaskDetailView: View {
         body["until"] = until ?? 0
         if next != nil {
             Task { await st.run(id, "remind", body: body, patch: until.map { TaskPatch.remind($0, archived: false) } ?? TaskPatch()) }
-            decided(until.map { "Reminder set · back \(RemindTime.text($0))" } ?? "Reminder set") { Task { await st.run(id, "unremind") } }
+            decided(until.map { "Reminder set · back \(RemindTime.text($0))" } ?? "Reminder set", away: true) { Task { await st.run(id, "unremind") } }
             return
         }
         st.show(until.map { "Reminder set · back \(RemindTime.text($0))" } ?? "Reminder set", undoTask: id)
@@ -977,7 +977,7 @@ struct TaskDetailView: View {
         let note = task?.isWorkflow == true ? "Back in Workflows" : "Archived"
         Task { await s.run(id, "archive") }
         if next != nil {
-            decided(note, archived: true) { Task { await s.run(id, "unarchive") } }
+            decided(note, away: true) { Task { await s.run(id, "unarchive") } }
             return
         }
         s.show(note, undo: { Task { await s.run(id, "unarchive") } }, reopen: id, icon: "archivebox")

@@ -385,10 +385,10 @@ struct BehaviorView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("Open the next task after Archive", isOn: $autoNext)
+                Toggle("Open the next task after Archive or a reminder", isOn: $autoNext)
                     .tint(Palette.live)
-            } header: { Text("After Archive") } footer: {
-                Text("On (default): after Archive the next task that needs you opens by itself. After an answer or a reminder the task stays open. Off: it stays open after Archive too, and the note has a Next button. This device only.")
+            } header: { Text("After Archive or a reminder") } footer: {
+                Text("On (default): after Archive or a reminder the next task that needs you opens by itself. After an answer the task stays open. Off: it stays open after Archive and reminders too, and the note has a Next button. This device only.")
             }
             if store.me != nil {
                 Section {
