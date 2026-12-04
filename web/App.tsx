@@ -332,6 +332,11 @@ export function App() {
   // "Only my tasks" (⇧O, the person's own setting): no Mine / Everyone switch, always only their tasks.
   const [onlyMine, setOnlyMine] = useState(false);
   const [sameTask, setSameTask] = useState(false);
+  // "Open the next task after a decision" (this device, on by default): after an option, a next step, a reply, Archive or
+  // a reminder the task in Needs you that waits longest opens at once, instead of the decided task staying open.
+  const [autoNext, setAutoNext] = useState(() => store.get("autoNext") !== "0");
+  const autoNextRef = useRef(autoNext);
+  autoNextRef.current = autoNext;
   // "Bring Taskdesk to the front" (the person's own setting, on by default): the Mac app comes forward when a task
   // newly lands in Needs you.
   const [bringToFront, setBringToFront] = useState(true);
@@ -735,6 +740,13 @@ export function App() {
         flash((e as Error).message);
       });
   }, [onlyMine, flash]);
+
+  const toggleAutoNext = useCallback(() => {
+    const on = !autoNextRef.current;
+    setAutoNext(on);
+    store.set("autoNext", on ? "1" : "0");
+    flash(on ? "After a decision the next task that needs you opens." : "After a decision the task stays open; → opens the next one.");
+  }, [flash]);
 
   const toggleSameTask = useCallback(() => {
     const on = !sameTask;
@@ -1425,6 +1437,13 @@ export function App() {
     setLeftId(from.id);
     const now = Date.now();
     const next = upNext(filterTasks(tasksRef.current, whoRef.current).filter((t) => viewOf(t, now) === "input"), from.id);
+    if (next && autoNextRef.current) {
+      // Straight on to the next task; Undo (Z) brings the decided one back.
+      setTab("input");
+      setSelected(next.id);
+      flashRef.current(what, { undo: undoable });
+      return;
+    }
     flashRef.current(next ? what : `${what} · Nothing else needs you`, { undo: undoable, next: next?.id });
   }, []);
   const archive = useCallback(async () => {
@@ -2031,6 +2050,13 @@ export function App() {
             .catch((e) => flash((e as Error).message)),
       })),
       {
+        id: "auto-next",
+        label: autoNext ? "Open the next task after a decision: off" : "Open the next task after a decision: on",
+        group: "Taskdesk",
+        hint: "Straight on to the next task that needs you",
+        run: toggleAutoNext,
+      },
+      {
         id: "same-task",
         label: sameTask ? "Follow-ups in the same task: off" : "Follow-ups in the same task: on",
         group: "Taskdesk",
@@ -2192,6 +2218,8 @@ export function App() {
     onlyMine,
     toggleSameTask,
     sameTask,
+    toggleAutoNext,
+    autoNext,
     toggleBringToFront,
     bringToFront,
     server,
@@ -2639,6 +2667,7 @@ export function App() {
             <SetTitle title="Behavior" />
             <SetGroup>
               {inElectron && <SetSwitch label="Bring Taskdesk to the front when a task needs you" tip="On a question, Done or an error; nothing happens while Taskdesk is in front" on={bringToFront} onChange={toggleBringToFront} />}
+              <SetSwitch label="Open the next task after a decision" tip="After an option, a next step, a reply, Archive or a reminder, the task in Needs you that waits longest opens; this device" on={autoNext} onChange={toggleAutoNext} />
               <SetSwitch label="Follow-ups in the same task" tip="Agents start no new task for a follow-up and propose no splits" on={sameTask} onChange={toggleSameTask} />
               {mp && <SetSwitch label="Only my tasks" keys="⇧O" tip="Hides the Mine / Everyone switch; your own setting" on={onlyMine} onChange={toggleOnlyMine} />}
               {server && (
