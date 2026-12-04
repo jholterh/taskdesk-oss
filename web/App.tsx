@@ -332,10 +332,10 @@ export function App() {
   // "Only my tasks" (⇧O, the person's own setting): no Mine / Everyone switch, always only their tasks.
   const [onlyMine, setOnlyMine] = useState(false);
   const [sameTask, setSameTask] = useState(false);
-  // "Open the next task after Archive or a reminder" (this device, on by default): when a task is put away (Archive, a
+  // "Open the next task after Archive or a reminder" (this device, off by default): when a task is put away (Archive, a
   // merge, a reminder) the task in Needs you that waits longest opens at once. A task that goes on (an option, a next
   // step, a reply) stays open.
-  const [autoNext, setAutoNext] = useState(() => store.get("autoNext") !== "0");
+  const [autoNext, setAutoNext] = useState(() => store.get("autoNext") === "1");
   const autoNextRef = useRef(autoNext);
   autoNextRef.current = autoNext;
   // "Bring Taskdesk to the front" (the person's own setting, on by default): the Mac app comes forward when a task

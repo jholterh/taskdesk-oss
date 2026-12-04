@@ -224,7 +224,7 @@ struct SettingsView: View {
     @State private var testResult: String?
     /// Claude usage (it lived in the list's toolbar; it is looked at rarely).
     @State private var showUsage = false
-    @AppStorage(Store.autoNextKey) private var autoNext = true
+    @AppStorage(Store.autoNextKey) private var autoNext = false
     @AppStorage(LinkOpening.key) private var linksInApp = false
     /// Settings › Behavior (every switch of how Taskdesk acts, on one page). `-demoBehavior 1` opens it (screenshots).
     @State private var showBehavior = UserDefaults.standard.bool(forKey: "demoBehavior")
@@ -377,7 +377,7 @@ struct SettingsView: View {
 /// Settings › Behavior: every switch of how Taskdesk acts, on one page (they used to fill the Settings list).
 struct BehaviorView: View {
     @EnvironmentObject var store: Store
-    @AppStorage(Store.autoNextKey) private var autoNext = true
+    @AppStorage(Store.autoNextKey) private var autoNext = false
     @AppStorage(LinkOpening.key) private var linksInApp = false
     @AppStorage(QuickLink.key) private var quickLink = QuickLink.fallback
     @State private var chipError: String?
@@ -385,10 +385,10 @@ struct BehaviorView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("Open the next task after Archive or a reminder", isOn: $autoNext)
+                Toggle("Open the next task after a decision", isOn: $autoNext)
                     .tint(Palette.live)
-            } header: { Text("After Archive or a reminder") } footer: {
-                Text("On (default): after Archive or a reminder the next task that needs you opens by itself. After an answer the task stays open. Off: it stays open after Archive and reminders too, and the note has a Next button. This device only.")
+            } header: { Text("After a decision") } footer: {
+                Text("Off (default): after an answer, Archive or a reminder the chat stays open, and the note has a Next button. On: the next task that needs you opens by itself. This device only.")
             }
             if store.me != nil {
                 Section {
