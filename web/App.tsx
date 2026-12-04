@@ -332,8 +332,8 @@ export function App() {
   // "Only my tasks" (⇧O, the person's own setting): no Mine / Everyone switch, always only their tasks.
   const [onlyMine, setOnlyMine] = useState(false);
   const [sameTask, setSameTask] = useState(false);
-  // "Open the next task after a decision" (this device, on by default): after an option, a next step, a reply, Archive or
-  // a reminder the task in Needs you that waits longest opens at once, instead of the decided task staying open.
+  // "Open the next task after Archive" (this device, on by default): when a task is archived (Archive, a merge) the task
+  // in Needs you that waits longest opens at once. A task that goes on (an option, a next step, a reply) stays open.
   const [autoNext, setAutoNext] = useState(() => store.get("autoNext") !== "0");
   const autoNextRef = useRef(autoNext);
   autoNextRef.current = autoNext;
@@ -745,7 +745,7 @@ export function App() {
     const on = !autoNextRef.current;
     setAutoNext(on);
     store.set("autoNext", on ? "1" : "0");
-    flash(on ? "After a decision the next task that needs you opens." : "After a decision the task stays open; → opens the next one.");
+    flash(on ? "After Archive the next task that needs you opens." : "After Archive the task stays open; → opens the next one.");
   }, [flash]);
 
   const toggleSameTask = useCallback(() => {
@@ -1433,11 +1433,12 @@ export function App() {
   whoRef.current = who;
   // After a decision (an option, a next step, a proposal, Archive, a reminder) the task stays open. A toast says what
   // happened, with Undo (Z) where it can be taken back and "Next task" (→) for the task in Needs you that waits longest.
-  const decided = useCallback((from: Task, what: string, undoable: boolean) => {
+  // Only a task that is done (`archived`: Archive, a merge) moves on to that task at once, with autoNext on.
+  const decided = useCallback((from: Task, what: string, undoable: boolean, archived = false) => {
     setLeftId(from.id);
     const now = Date.now();
     const next = upNext(filterTasks(tasksRef.current, whoRef.current).filter((t) => viewOf(t, now) === "input"), from.id);
-    if (next && autoNextRef.current) {
+    if (next && archived && autoNextRef.current) {
       // Straight on to the next task; Undo (Z) brings the decided one back.
       setTab("input");
       setSelected(next.id);
@@ -1453,7 +1454,7 @@ export function App() {
     remember(task);
     if (!un) {
       // The task stays open; Undo and Next task in the toast.
-      decided(task, task.workflow?.jobs.length ? "Back in Workflows" : "Archived", true);
+      decided(task, task.workflow?.jobs.length ? "Back in Workflows" : "Archived", true, true);
       await mutate(task.id, patches.archive(), () => api.action(task.id, "archive")).catch((e) => flash((e as Error).message));
       return;
     }
@@ -1543,7 +1544,7 @@ export function App() {
       if (card?.kind === "ask" && card.proposal && card.options.some((o) => (o.reply ?? o.label) === text)) {
         const merge = card.proposal.kind === "merge" && text === "merge";
         await mutate(task.id, merge ? patches.archive() : {}, () => api.reply(task.id, text, mode, askId))
-          .then(() => ((t: string) => decided(task, t.replace(/\.$/, ""), false))(merge ? "Merged. This task is archived." : text === "split" ? "Split off into a new task." : text === "move" ? "It goes on on your Mac." : text === "move-always" ? "It goes on on your Mac. From now on your Mac runs without asking (⇧D)." : text === "mac-run" ? "Runs on your Mac." : text === "mac-always" ? "Runs on your Mac. From now on without asking (⇧D to switch off)." : text === "mac-no" ? "Not run. The agent goes on without it." : text === "stay" ? "It stays here." : "Got it. Taskdesk won’t ask again."))
+          .then(() => ((t: string) => decided(task, t.replace(/\.$/, ""), false, merge))(merge ? "Merged. This task is archived." : text === "split" ? "Split off into a new task." : text === "move" ? "It goes on on your Mac." : text === "move-always" ? "It goes on on your Mac. From now on your Mac runs without asking (⇧D)." : text === "mac-run" ? "Runs on your Mac." : text === "mac-always" ? "Runs on your Mac. From now on without asking (⇧D to switch off)." : text === "mac-no" ? "Not run. The agent goes on without it." : text === "stay" ? "It stays here." : "Got it. Taskdesk won’t ask again."))
           .catch((e) => flash((e as Error).message));
         return;
       }
@@ -2051,7 +2052,7 @@ export function App() {
       })),
       {
         id: "auto-next",
-        label: autoNext ? "Open the next task after a decision: off" : "Open the next task after a decision: on",
+        label: autoNext ? "Open the next task after Archive: off" : "Open the next task after Archive: on",
         group: "Taskdesk",
         hint: "Straight on to the next task that needs you",
         run: toggleAutoNext,
@@ -2667,7 +2668,7 @@ export function App() {
             <SetTitle title="Behavior" />
             <SetGroup>
               {inElectron && <SetSwitch label="Bring Taskdesk to the front when a task needs you" tip="On a question, Done or an error; nothing happens while Taskdesk is in front" on={bringToFront} onChange={toggleBringToFront} />}
-              <SetSwitch label="Open the next task after a decision" tip="After an option, a next step, a reply, Archive or a reminder, the task in Needs you that waits longest opens; this device" on={autoNext} onChange={toggleAutoNext} />
+              <SetSwitch label="Open the next task after Archive" tip="After Archive (or a merge) the task in Needs you that waits longest opens; a task that goes on stays open; this device" on={autoNext} onChange={toggleAutoNext} />
               <SetSwitch label="Follow-ups in the same task" tip="Agents start no new task for a follow-up and propose no splits" on={sameTask} onChange={toggleSameTask} />
               {mp && <SetSwitch label="Only my tasks" keys="⇧O" tip="Hides the Mine / Everyone switch; your own setting" on={onlyMine} onChange={toggleOnlyMine} />}
               {server && (

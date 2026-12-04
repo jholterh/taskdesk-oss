@@ -606,11 +606,11 @@ struct TaskDetailView: View {
     // MARK: Decisions and the inbox flow (docs/cards.md §3)
 
     /// After a decision the chat stays open: a note says what happened, with Undo when it can be taken
-    /// back and Next for the task in Needs you that waits longest. With "Open the next task" on (Settings, this device)
-    /// the screen goes on to that task (or the list) at once instead.
-    private func decided(_ text: String, undo: (() -> Void)? = nil) {
+    /// back and Next for the task in Needs you that waits longest. Only after Archive (`archived`), with "Open the next
+    /// task after Archive" on (Settings, this device), the screen goes on to that task (or the list) at once instead.
+    private func decided(_ text: String, archived: Bool = false, undo: (() -> Void)? = nil) {
         guard let next else { return }
-        guard store.autoNext else {
+        guard archived, store.autoNext else {
             let n = store.nextNeedsYou(after: taskId)
             store.show(n != nil ? text : text + " · nothing else needs you", undo: undo, reopen: nil, next: n?.id, icon: "checkmark")
             return
@@ -977,7 +977,7 @@ struct TaskDetailView: View {
         let note = task?.isWorkflow == true ? "Back in Workflows" : "Archived"
         Task { await s.run(id, "archive") }
         if next != nil {
-            decided(note) { Task { await s.run(id, "unarchive") } }
+            decided(note, archived: true) { Task { await s.run(id, "unarchive") } }
             return
         }
         s.show(note, undo: { Task { await s.run(id, "unarchive") } }, reopen: id, icon: "archivebox")

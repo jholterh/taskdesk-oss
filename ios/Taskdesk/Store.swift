@@ -251,8 +251,8 @@ final class Store: ObservableObject {
 
     /// The task that opens after a decision (docs/cards.md §3): the one in Needs you that waits longest (oldest change),
     /// not this one, and one I may act on.
-    /// The person's choice on this device (Settings › After a decision): on = the next task that needs them opens by
-    /// itself after a decision (default); off = the chat stays open and the note has a Next button.
+    /// The person's choice on this device (Settings › Behavior): on = the next task that needs them opens by itself
+    /// after Archive (default); off = the chat stays open and the note has a Next button. A task that goes on always stays.
     static let autoNextKey = "autoNext"
     var autoNext: Bool { UserDefaults.standard.object(forKey: Store.autoNextKey) as? Bool ?? true }
 
