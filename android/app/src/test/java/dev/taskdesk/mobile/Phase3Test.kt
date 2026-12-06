@@ -22,6 +22,8 @@ class Phase3Test {
         assertEquals("Look at this" to listOf("/home/a/.taskdesk/uploads/2026-12-06/x.png", "/tmp/b.pdf"), Attachments.split(text))
         assertEquals("plain", Attachments.compose(" plain ", emptyList()))
         assertEquals("Attached files (open them with the Read tool):\n- /x.jpg", Attachments.compose("", listOf("/x.jpg")))
+        // The web composer numbers images ("[image #1]" in the text): the number is not part of the path.
+        assertEquals("See [image #1]" to listOf("/u/x.png", "/u/b.pdf"), Attachments.split("See [image #1]\n\nAttached files (open them with the Read tool):\n- /u/x.png (image #1)\n- /u/b.pdf"))
     }
 
     @Test fun `media of a card - its paths and file links to images and videos`() {

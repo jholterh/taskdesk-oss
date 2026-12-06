@@ -23,6 +23,9 @@ object Media {
 object Attachments {
     const val MARKER = "Attached files (open them with the Read tool):"
 
+    /** An image's number after its path ("/x.png (image #2)", web/imagerefs.ts); not part of the path. */
+    private val IMAGE_NUMBER = Regex("""\s+\(image #\d+\)$""")
+
     /** The message with the saved files' paths after it. */
     fun compose(text: String, paths: List<String>): String =
         if (paths.isEmpty()) text.trim() else "$text\n\n$MARKER\n${paths.joinToString("\n") { "- $it" }}".trim()
@@ -31,7 +34,7 @@ object Attachments {
     fun split(text: String): Pair<String, List<String>> {
         val at = text.indexOf(MARKER)
         if (at < 0) return text to emptyList()
-        val files = text.substring(at + MARKER.length).lines().map { it.trim().removePrefix("- ").trim() }.filter { it.isNotEmpty() }
+        val files = text.substring(at + MARKER.length).lines().map { it.trim().removePrefix("- ").trim().replace(IMAGE_NUMBER, "") }.filter { it.isNotEmpty() }
         return text.substring(0, at).trim() to files
     }
 }

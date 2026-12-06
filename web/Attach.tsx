@@ -1,14 +1,23 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { api, type Upload } from './api.ts';
 import { I } from './icons.tsx';
 import { Lightbox } from './Lightbox.tsx';
+import { fileLine, refParts } from './imagerefs.ts';
 
 type Item = { key: string; name: string; size: number; preview?: string; upload?: Upload; error?: string };
 
 const kb = (n: number) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
-/** Files the person drops, pastes or picks for a message. They upload at once; the message then names their paths. */
-export function useAttachments() {
+/** What the composer does when images come and go: put "[image #n]" into its text, take it out again (imagerefs.ts). */
+type RefHooks = { onImage?: (n: number) => void; onImageRemoved?: (n: number) => void };
+
+/** Files the person drops, pastes or picks for a message. They upload at once; the message then names their paths
+ *  (images with their number, so "[image #2]" in the text names one file). */
+export function useAttachments(hooks: RefHooks = {}) {
+  const hooksRef = useRef(hooks);
+  hooksRef.current = hooks;
+  // How many images are attached now: an image added gets the next number at once (before React renders).
+  const imageCount = useRef(0);
   const [items, setItems] = useState<Item[]>([]);
   const [dragging, setDragging] = useState(false);
   // The composer's image open in the lightbox (its index among the images) and where its tile sits.
@@ -23,6 +32,7 @@ export function useAttachments() {
       const key = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const preview = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
       setItems((list) => [...list, { key, name: file.name || 'Pasted image', size: file.size, preview }]);
+      if (preview) hooksRef.current.onImage?.(++imageCount.current);
       const p = api.upload(file).then(
         (u) => (setItems((list) => list.map((it) => (it.key === key ? { ...it, upload: u } : it))), u),
         (e: Error) => (setItems((list) => list.map((it) => (it.key === key ? { ...it, error: e.message } : it))), null),
@@ -33,6 +43,12 @@ export function useAttachments() {
 
   const remove = (key: string) => {
     setOpen(null);
+    const images = items.filter((x) => x.preview);
+    const n = images.findIndex((x) => x.key === key) + 1;
+    if (n > 0) {
+      imageCount.current = Math.max(0, imageCount.current - 1);
+      hooksRef.current.onImageRemoved?.(n);
+    }
     setItems((list) => {
       const it = list.find((x) => x.key === key);
       if (it?.preview) URL.revokeObjectURL(it.preview);
@@ -42,6 +58,7 @@ export function useAttachments() {
   };
   const clear = () => {
     setOpen(null);
+    imageCount.current = 0;
     items.forEach((it) => it.preview && URL.revokeObjectURL(it.preview));
     uploads.current.clear();
     setItems([]);
@@ -51,9 +68,11 @@ export function useAttachments() {
   const ready = items.filter((it) => it.upload);
 
   /** The message text with the uploaded files listed for the agent. */
+  // An image's number is its place among the images, as on its tile.
+  const numberOf = (it: Item) => (it.preview ? items.filter((x) => x.preview).indexOf(it) + 1 : undefined);
   const compose = (text: string) => {
     if (!ready.length) return text;
-    const list = ready.map((it) => `- ${it.upload!.path}`).join('\n');
+    const list = ready.map((it) => fileLine(it.upload!.path, numberOf(it))).join('\n');
     return `${text}\n\nAttached files (open them with the Read tool):\n${list}`.trim();
   };
 
@@ -62,11 +81,16 @@ export function useAttachments() {
    * end: the UI moves on at once, the send waits for this in the background.
    */
   const settled = () => {
-    const pending = items.filter((it) => !it.error).map((it) => it.upload ?? uploads.current.get(it.key) ?? Promise.resolve(null));
+    const pending = items
+      .filter((it) => !it.error)
+      .map((it) => {
+        const n = numberOf(it);
+        return Promise.resolve(it.upload ?? uploads.current.get(it.key) ?? null).then((u) => (u ? fileLine(u.path, n) : null));
+      });
     return async (text: string) => {
-      const done = (await Promise.all(pending)).filter((u): u is Upload => !!u);
+      const done = (await Promise.all(pending)).filter((l): l is string => !!l);
       if (!done.length) return text;
-      return `${text}\n\nAttached files (open them with the Read tool):\n${done.map((u) => `- ${u.path}`).join('\n')}`.trim();
+      return `${text}\n\nAttached files (open them with the Read tool):\n${done.join('\n')}`.trim();
     };
   };
 
@@ -166,4 +190,50 @@ export function deferSend(files: ReturnType<typeof useAttachments>, typed: strin
   if (!uploading) return send(now);
   if (typed) return send(typed, () => full(typed));
   void full("").then((t) => t && send(t));
+}
+
+// The textarea's styles a copy of its text needs to wrap exactly like it.
+const MIRROR = ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderBottomWidth', 'textIndent', 'wordSpacing', 'tabSize'] as const;
+
+/**
+ * "[image #n]" in the composer shows as a chip: a copy of the text lies over the textarea (same place, same wrapping,
+ * clicks go through), invisible except for a tinted box behind each label. The textarea stays a plain textarea.
+ */
+export function RefChips({ target, text }: { target: React.RefObject<HTMLTextAreaElement | null>; text: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  const parts = refParts(text);
+  const has = parts.some((p) => typeof p !== 'string');
+  useLayoutEffect(() => {
+    const ta = target.current;
+    const el = box.current;
+    if (!ta || !el) return;
+    const place = () => {
+      const cs = getComputedStyle(ta);
+      for (const k of MIRROR) el.style[k] = cs[k];
+      el.style.borderStyle = 'solid';
+      el.style.borderColor = 'transparent';
+      el.style.top = `${ta.offsetTop}px`;
+      el.style.left = `${ta.offsetLeft}px`;
+      el.style.width = `${ta.offsetWidth}px`;
+      el.style.height = `${ta.offsetHeight}px`;
+      el.scrollTop = ta.scrollTop;
+    };
+    place();
+    const ro = new ResizeObserver(place);
+    ro.observe(ta);
+    const onScroll = () => (el.scrollTop = ta.scrollTop);
+    ta.addEventListener('scroll', onScroll);
+    return () => {
+      ro.disconnect();
+      ta.removeEventListener('scroll', onScroll);
+    };
+  });
+  if (!has) return null;
+  return (
+    <div ref={box} className="ref-chips" aria-hidden="true">
+      {parts.map((p, i) => (typeof p === 'string' ? p : <mark key={i}>{`[image #${p.n}]`}</mark>))}
+      {/* A last line break in a textarea still makes a line: keep the copy as tall. */}
+      {text.endsWith('\n') ? ' ' : null}
+    </div>
+  );
 }

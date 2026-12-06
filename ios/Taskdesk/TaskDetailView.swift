@@ -1659,7 +1659,9 @@ enum Attachments {
     static func split(_ text: String) -> (body: String, files: [String]) {
         guard let r = text.range(of: marker) else { return (text, []) }
         let files = text[r.upperBound...].split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: #"^- "#, with: "", options: .regularExpression) }
+            .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: #"^- "#, with: "", options: .regularExpression)
+                // An image's number after its path ("/x.png (image #2)", web/imagerefs.ts) is not part of the path.
+                .replacingOccurrences(of: #"\s+\(image #\d+\)$"#, with: "", options: .regularExpression) }
             .filter { !$0.isEmpty }
         return (String(text[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines), files)
     }
