@@ -26,6 +26,14 @@ class Phase3Test {
         assertEquals("See [image #1]" to listOf("/u/x.png", "/u/b.pdf"), Attachments.split("See [image #1]\n\nAttached files (open them with the Read tool):\n- /u/x.png (image #1)\n- /u/b.pdf"))
     }
 
+    @Test fun `image labels name their files and split the text for chips`() {
+        val text = "See [image #1] and [image #2].\n\nAttached files (open them with the Read tool):\n- /u/x.png (image #1)\n- /u/b.pdf\n- /u/my file (1).png (image #2)"
+        assertEquals(mapOf(1 to "/u/x.png", 2 to "/u/my file (1).png"), Attachments.imageRefs(text))
+        assertEquals(emptyMap<Int, String>(), Attachments.imageRefs("no files"))
+        assertEquals(listOf("See " to null, "[image #1]" to 1, " and " to null, "[image #12]" to 12, "." to null), Attachments.refParts("See [image #1] and [image #12]."))
+        assertEquals(listOf("plain" to null), Attachments.refParts("plain"))
+    }
+
     @Test fun `media of a card - its paths and file links to images and videos`() {
         val e = json.decodeFromString(ChatEvent.serializer(), """{"id":"1","kind":"done","media":["/a.png"],"links":[{"label":"v","url":"file:///b%20c.mp4"},{"label":"doc","url":"file:///d.pdf"},{"label":"same","url":"file:///a.png"}]}""")
         assertEquals(listOf("/a.png", "/b c.mp4"), Media.of(e))

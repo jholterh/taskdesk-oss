@@ -1362,15 +1362,19 @@ struct EventView: View {
                     if event.by == "coordinator" { Label("from Coordinator", systemImage: "safari").font(.caption2.weight(.semibold)).foregroundStyle(Palette.info) }
                     if let author { Text(author).font(.caption2.weight(.semibold)).foregroundStyle(Palette.inkMuted) }
                     let msg = Attachments.split(event.text ?? "")
+                    let media = Media.unique(msg.files.filter(Media.isMedia) + Media.inText(msg.body))
                     if let v = event.voice {
                         VoiceBubble(voice: v, text: msg.body, fill: userFill)
                     } else if !msg.body.isEmpty {
-                        Text(Markdown.inline(msg.body)).textSelection(.enabled)
+                        Group {
+                            if msg.refs.isEmpty { Text(Markdown.inline(msg.body)) } else { RefText(text: msg.body, refs: msg.refs, paths: media) }
+                        }
+                        .textSelection(.enabled)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .foregroundStyle(userInk)
                             .background(userFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                     }
-                    MediaList(paths: Media.unique(msg.files.filter(Media.isMedia) + Media.inText(msg.body)))
+                    MediaList(paths: media)
                     ForEach(msg.files.filter { !Media.isMedia($0) }, id: \.self) { f in
                         Label((f as NSString).lastPathComponent, systemImage: "doc").font(.caption).foregroundStyle(Palette.inkMuted)
                     }
@@ -1656,15 +1660,93 @@ extension ChatEvent {
 /// The file list the Mac composer appends to a message ("Attached files …").
 enum Attachments {
     static let marker = "Attached files (open them with the Read tool):"
-    static func split(_ text: String) -> (body: String, files: [String]) {
-        guard let r = text.range(of: marker) else { return (text, []) }
+    /// A file line's image number ("/x.png (image #2)", web/imagerefs.ts): not part of the path.
+    private static let numbered = #/^(.*\S)\s+\(image #(\d+)\)$/#
+    /// The typed text, the files, and which file each "[image #n]" in the text names.
+    static func split(_ text: String) -> (body: String, files: [String], refs: [Int: String]) {
+        guard let r = text.range(of: marker) else { return (text, [], [:]) }
+        var refs: [Int: String] = [:]
         let files = text[r.upperBound...].split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: #"^- "#, with: "", options: .regularExpression)
-                // An image's number after its path ("/x.png (image #2)", web/imagerefs.ts) is not part of the path.
-                .replacingOccurrences(of: #"\s+\(image #\d+\)$"#, with: "", options: .regularExpression) }
+            .map { line -> String in
+                let l = line.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: #"^- "#, with: "", options: .regularExpression)
+                guard let m = l.wholeMatch(of: numbered), let n = Int(m.2) else { return l }
+                refs[n] = String(m.1)
+                return String(m.1)
+            }
             .filter { !$0.isEmpty }
-        return (String(text[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines), files)
+        return (String(text[..<r.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines), files, refs)
     }
+
+    /// The scheme of an image label's link inside a message ("taskdesk-image://2").
+    static let refScheme = "taskdesk-image"
+    /// The text with each "[image #n]" of an attached image as a Markdown link, so it becomes one tappable run.
+    static func refMarkdown(_ body: String, numbers: Set<Int>) -> String {
+        body.replacing(#/\[image #(\d+)\]/#) { m in
+            guard let n = Int(m.1), numbers.contains(n) else { return String(m.0) }
+            return "[image #\(n)](\(refScheme)://\(n))"
+        }
+    }
+}
+
+/// A sent message's text with each "[image #n]" as a chip: the image's thumbnail and "image #n", like the web and
+/// Conductor. A tap on the label opens that image full screen among the message's media.
+struct RefText: View {
+    let text: String
+    let refs: [Int: String]
+    /// The message's media, in the order the viewer swipes through them.
+    let paths: [String]
+    @EnvironmentObject var store: Store
+    @State private var thumbs: [Int: UIImage] = [:]
+    @State private var open: Int?
+
+    var body: some View {
+        rendered
+            .environment(\.openURL, OpenURLAction { url in
+                guard url.scheme == Attachments.refScheme else { return LinkOpening.handle(url) }
+                if let n = Int(url.host() ?? ""), let p = refs[n], let i = paths.firstIndex(of: p) { open = i }
+                return .handled
+            })
+            .fullScreenCover(item: Binding(get: { open.map(Opened.init) }, set: { open = $0?.id })) { o in
+                MediaViewer(paths: paths, index: o.id)
+            }
+            .task(id: refs) {
+                guard let api = store.api else { return }
+                for (n, p) in refs.sorted(by: { $0.key < $1.key }) where thumbs[n] == nil {
+                    if let img = await MediaCache.image(p, api: api) { thumbs[n] = Self.thumb(img) }
+                }
+            }
+    }
+
+    private var rendered: Text {
+        let a = Markdown.inline(Attachments.refMarkdown(text, numbers: Set(refs.keys)))
+        var out = Text("")
+        for run in a.runs {
+            guard let url = run.link, url.scheme == Attachments.refScheme, let n = Int(url.host() ?? "") else {
+                out = out + Text(AttributedString(a[run.range]))
+                continue
+            }
+            var label = AttributedString("\u{2009}image #\(n)\u{2009}")
+            label.link = url
+            label.backgroundColor = Palette.surfaceStrong
+            label.font = .footnote.weight(.medium)
+            let thumb = thumbs[n].map { Text(Image(uiImage: $0)) } ?? Text(Image(systemName: "photo")).font(.footnote)
+            out = out + thumb.baselineOffset(-2) + Text(label)
+        }
+        return out
+    }
+
+    /// The thumbnail in the line: 18 × 14 pt, cropped to fill, rounded.
+    static func thumb(_ img: UIImage) -> UIImage {
+        let size = CGSize(width: 18, height: 14)
+        guard img.size.width > 0, img.size.height > 0 else { return img }
+        return UIGraphicsImageRenderer(size: size).image { _ in
+            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 3).addClip()
+            let s = max(size.width / img.size.width, size.height / img.size.height)
+            let w = img.size.width * s, h = img.size.height * s
+            img.draw(in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
+        }
+    }
+    private struct Opened: Identifiable { let id: Int }
 }
 
 struct MediaList: View {
