@@ -46,12 +46,18 @@ td_heavy_try() {
 }
 
 td_heavy_holders() {
-  local f pid task since label
+  local f pid line task since label
   for f in "$td_heavy_dir"/run.*; do
     [ -f "$f" ] || continue
     pid=${f##*.}
     [ -d "/proc/$pid" ] || continue
-    IFS=$'\t' read -r task since label <"$f" || true
+    # Split by hand: a tab is IFS whitespace, so `read` would drop an empty task field and shift the rest.
+    IFS= read -r line <"$f" || true
+    task=${line%%$'\t'*}
+    line=${line#*$'\t'}
+    since=${line%%$'\t'*}
+    label=${line#*$'\t'}
+    case $since in '' | *[!0-9]*) since=$(date +%s) ;; esac
     printf '  - %s (task %s, for %ss)\n' "$label" "${task:-?}" "$(($(date +%s) - ${since:-0}))"
   done
 }
