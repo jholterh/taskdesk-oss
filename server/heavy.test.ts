@@ -67,13 +67,15 @@ test('slots: a quarter of the cores by default, the env sets or turns it off', (
   assert.equal(heavySlots({ TASKDESK_HEAVY_SLOTS: '3' }, 8), 3);
   assert.equal(heavySlots({ TASKDESK_HEAVY_SLOTS: '0' }, 8), 0);
   assert.equal(heavySlots({ TASKDESK_HEAVY_SLOTS: 'off' }, 8), 0);
+  assert.equal(heavySlots({ TASKDESK_HEAVY_SLOTS: '99' }, 8), 32, 'as many as install-server.sh makes');
+  assert.equal(heavySlots({}, 256), 32);
 });
 
 test('the hook wraps a heavy command, keeps the rest of the input and lifts the foreground time limit', () => {
   assert.equal(heavyInput({ command: 'git status' }, 2, '/s'), null);
   assert.equal(heavyInput({ command: 'tsc' }, 0, '/s'), null);
   const fg = heavyInput({ command: 'pnpm typecheck', description: 'Type check' }, 2, '/s')!;
-  assert.match(String(fg.command), /^\. '\/s' 2 300 'pnpm typecheck' && \{ pnpm typecheck\n\}; __td_rc=\$\?; td_heavy_release/);
+  assert.match(String(fg.command), /^\. '\/s' 2 120 'pnpm typecheck' && \{ pnpm typecheck\n\}; __td_rc=\$\?; td_heavy_release/);
   assert.equal(fg.description, 'Type check');
   assert.equal(fg.timeout, HEAVY_TIMEOUT_MS);
   const bg = heavyInput({ command: 'pnpm test', run_in_background: true }, 2, '/s')!;
@@ -143,5 +145,25 @@ test('slot script: cd and variables of the command stay in the shell (Bash keeps
 
 test('slot script without a usable folder runs the command at once', async () => {
   const r = await sh(wrapHeavy('echo ok', 1, 5, SCRIPT), { TASKDESK_HEAVY_DIR: '/proc/no-such/slots' });
+  assert.equal(r.out.trim(), 'ok');
+});
+
+test('slot script follows no file another user planted: a symlinked slot is skipped, a symlinked marker is not written through', { skip: !hasFlock }, async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'td-heavy-link-'));
+  const slots = path.join(d, 'slots');
+  fs.mkdirSync(slots);
+  const victim = path.join(d, 'victim');
+  fs.writeFileSync(victim, 'keep me\n');
+  fs.symlinkSync(victim, path.join(slots, 'slot.1'));
+  // The shell plants a symlink at its own marker name first (the name another user would guess from the pid).
+  const r = await sh(`ln -s ${victim} ${slots}/run.$$; ${wrapHeavy('echo ran', 2, 5, SCRIPT)}`, { TASKDESK_HEAVY_DIR: slots });
+  assert.equal(r.out.trim(), 'ran', 'slot.2 was used');
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'keep me\n');
+  assert.ok(fs.lstatSync(path.join(slots, 'slot.1')).isSymbolicLink());
+});
+
+test('slot script in a folder of another owner (like the server one, made by root): makes no slot files', { skip: !hasFlock || process.getuid?.() === 0 }, async () => {
+  // / is not ours to write: nothing gets made, the command runs at once.
+  const r = await sh(wrapHeavy('echo ok', 1, 5, SCRIPT), { TASKDESK_HEAVY_DIR: '/' });
   assert.equal(r.out.trim(), 'ok');
 });

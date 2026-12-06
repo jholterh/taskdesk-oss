@@ -20,8 +20,8 @@ export function heavySlots(env: NodeJS.ProcessEnv = process.env, cpus = os.cpus(
   const v = (env.TASKDESK_HEAVY_SLOTS ?? '').trim().toLowerCase();
   if (v === 'off' || v === '0') return 0;
   const n = Number.parseInt(v, 10);
-  if (Number.isFinite(n) && n > 0) return Math.min(n, 64);
-  return Math.max(1, Math.floor(cpus / 4));
+  if (Number.isFinite(n) && n > 0) return Math.min(n, 32);
+  return Math.min(32, Math.max(1, Math.floor(cpus / 4)));
 }
 
 // A heavy command: a word of its own (start, after a separator, `npx`/`pnpm exec`, a path) and not only asking for
@@ -47,8 +47,9 @@ export function heavyScript(): string {
   return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'kit', 'bin', 'heavy-slot');
 }
 
-/** How long a command may wait for a slot: a foreground one has Bash's 10-minute limit, a background one does not. */
-export const waitFor = (background: boolean) => (background ? 1800 : 300);
+/** How long a command may wait for a slot: a foreground one has Bash's 10-minute limit (so 2 min, leaving 8 for the
+ *  command; after that the agent runs it in the background), a background one has no limit. */
+export const waitFor = (background: boolean) => (background ? 1800 : 120);
 
 /** The command with the slot around it. The command's own text stays as it was (heredocs, comments, `cd`). */
 export function wrapHeavy(command: string, slots: number, wait: number, script = heavyScript()): string {

@@ -9,6 +9,11 @@
 # A slot is an flock on <dir>/slot.<n>: held by the shell (and every process it starts, also ones in the background)
 # until td_heavy_release or the shell ends, also when it is killed. While the shell waits it writes wait.<pid>, while
 # it holds a slot run.<pid> (one line: task, since, label), so Taskdesk can show "Waiting for a heavy-job slot".
+# Several people's Linux users share the folder, so nothing here may follow a file another user planted: the folder
+# is sticky (1777) and root makes the slot files (install-server.sh, tmpfiles.d); a slot file is only opened for
+# reading (flock needs no more) and only when it is a plain file, never a symlink; a marker is written only as a new
+# file (noclobber: O_EXCL, which never follows a symlink). Only a folder of the user's own (a test, a Mac) gets its
+# slot files made here.
 # No flock (macOS) or no usable folder: the command runs at once.
 # After <max-wait-seconds> without a free slot it gives up with exit 75 and a note; the agent runs it again later.
 
@@ -19,25 +24,28 @@ td_heavy_dir=${TASKDESK_HEAVY_DIR:-/run/lock/taskdesk-heavy}
 td_heavy_fd=
 
 td_heavy_release() {
-  if [ -n "$td_heavy_fd" ]; then exec {td_heavy_fd}>&-; fi
+  if [ -n "$td_heavy_fd" ]; then exec {td_heavy_fd}<&-; fi
   td_heavy_fd=
   rm -f "$td_heavy_dir/run.$$" "$td_heavy_dir/wait.$$" 2>/dev/null
   return 0
 }
 
 td_heavy_mark() { # kind
-  # One line: task id, since (epoch seconds), label. Mode 0666: another person's shell may clean it up.
-  (umask 0 && printf '%s\t%s\t%s\n' "${TASKDESK_TASK:-}" "$(date +%s)" "${td_heavy_label//[$'\t\n']/ }" >"$td_heavy_dir/$1.$$") 2>/dev/null || true
+  # One line: task id, since (epoch seconds), label. Our own old marker goes first; a file another user put at this
+  # name stays (sticky folder), and noclobber then refuses to write through it.
+  local f="$td_heavy_dir/$1.$$"
+  rm -f "$f" 2>/dev/null
+  (set -C && umask 022 && printf '%s\t%s\t%s\n' "${TASKDESK_TASK:-}" "$(date +%s)" "${td_heavy_label//[$'\t\n']/ }" >"$f") 2>/dev/null || true
 }
 
 td_heavy_try() {
   local i=1 f
   while [ "$i" -le "$td_heavy_slots" ]; do
     f="$td_heavy_dir/slot.$i"
-    [ -e "$f" ] || (umask 0 && : >>"$f") 2>/dev/null
-    if [ -w "$f" ] && exec {td_heavy_fd}>>"$f"; then
+    if [ ! -e "$f" ] && [ ! -L "$f" ] && [ -O "$td_heavy_dir" ]; then (set -C && umask 022 && : >"$f") 2>/dev/null; fi
+    if [ -f "$f" ] && [ ! -L "$f" ] && exec {td_heavy_fd}<"$f"; then
       if flock -n "$td_heavy_fd"; then return 0; fi
-      exec {td_heavy_fd}>&-
+      exec {td_heavy_fd}<&-
     fi
     td_heavy_fd=
     i=$((i + 1))
@@ -64,10 +72,9 @@ td_heavy_holders() {
 
 td_heavy_acquire() {
   command -v flock >/dev/null 2>&1 || return 0
-  # Not sticky (1777) on purpose: the kernel's protected_regular refuses to open another user's file in a sticky
-  # folder, and every person's user shares these slots.
-  [ -d "$td_heavy_dir" ] || (umask 0 && mkdir -p "$td_heavy_dir") 2>/dev/null
-  [ -d "$td_heavy_dir" ] && [ -w "$td_heavy_dir" ] || return 0
+  # A missing folder becomes the user's own (a test, a computer without the server's setup).
+  [ -d "$td_heavy_dir" ] || (umask 077 && mkdir -p "$td_heavy_dir") 2>/dev/null
+  [ -d "$td_heavy_dir" ] && [ ! -L "$td_heavy_dir" ] && [ -w "$td_heavy_dir" ] || return 0
   case $td_heavy_slots in '' | *[!0-9]* | 0) return 0 ;; esac
   if td_heavy_try; then
     td_heavy_mark run
