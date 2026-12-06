@@ -1721,8 +1721,7 @@ struct RefText: View {
     private var rendered: Text {
         let a = Markdown.inline(Attachments.refMarkdown(text, numbers: Set(refs.keys)))
         // A chip is three pieces in the line: a left cap with the thumbnail, the label (tappable link) and a right cap,
-        // all on the card colour, so it stands out from the bubble like a chip. The caps are as tall as the label's
-        // background (the body font's line) and sit on its descender.
+        // all on the card colour, so it stands out from the bubble like a chip.
         let font = UIFont.preferredFont(forTextStyle: .body)
         let fill = UIColor(Palette.surface).resolvedColor(with: UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light))
         let edge = UIColor(Palette.inkFaint).withAlphaComponent(0.35).resolvedColor(with: UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light))
@@ -1736,9 +1735,12 @@ struct RefText: View {
             label.link = url
             label.backgroundColor = Palette.surface
             label.foregroundColor = Palette.ink
-            let left = Self.cap(thumb: thumbs[n], height: font.lineHeight, fill: fill, edge: edge, left: true)
-            let right = Self.cap(thumb: nil, height: font.lineHeight, fill: fill, edge: edge, left: false)
-            out = out + Text(Image(uiImage: left)).baselineOffset(font.descender) + Text(label) + Text(Image(uiImage: right)).baselineOffset(font.descender)
+            // SwiftUI paints a run's background about 3.7 pt taller than the font's line, mostly above it (measured in
+            // the simulator); the caps take the same box so the chip is one shape.
+            let h = font.lineHeight + 3.7, off = font.descender - 0.6
+            let left = Self.cap(thumb: thumbs[n], height: h, fill: fill, edge: edge, left: true)
+            let right = Self.cap(thumb: nil, height: h, fill: fill, edge: edge, left: false)
+            out = out + Text(Image(uiImage: left)).baselineOffset(off) + Text(label) + Text(Image(uiImage: right)).baselineOffset(off)
         }
         return out
     }
@@ -1750,8 +1752,8 @@ struct RefText: View {
         return UIGraphicsImageRenderer(size: size).image { _ in
             let rect = CGRect(origin: .zero, size: size)
             // A rounded rect wider than the cap, cut at the inner side, so only the outer corners are round.
-            let body = left ? CGRect(x: 0.5, y: 0.5, width: size.width + r, height: size.height - 1)
-                            : CGRect(x: -r, y: 0.5, width: size.width + r - 0.5, height: size.height - 1)
+            let body = left ? CGRect(x: 0, y: 0, width: size.width + r, height: size.height)
+                            : CGRect(x: -r, y: 0, width: size.width + r, height: size.height)
             UIBezierPath(rect: rect).addClip()
             let path = UIBezierPath(roundedRect: body, cornerRadius: r)
             fill.setFill(); path.fill()
