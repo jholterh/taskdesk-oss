@@ -224,18 +224,18 @@ export const SETUP_ITEMS: SetupItem[] = [
     optional: true,
     about: 'Answer cards from your phone, approve sign-ins, payments and jobs on your computer, and get a push when a task needs you.',
     manual: {
-      open: 'iphone',
+      open: 'phone',
       label: 'Show QR code',
       steps: [
         'iPhone: the app is not in the App Store yet. TestFlight, if your team offers it, or build it on a Mac with Xcode (SETUP.md, "iPhone and iPad app"): iPhone on the cable, then pnpm mobile:install in ~/Source/taskdesk.',
-        'Android: a preview APK on github.com/linedesk/taskdesk/releases/tag/android-preview (docs/android.md). Allow installs from that source, then open it.',
+        'Android: from Google Play (play.google.com/store/apps/details?id=dev.taskdesk.mobile), or without Play the APK on github.com/linedesk/taskdesk/releases/tag/android-preview (docs/android.md).',
         'Tailscale on the phone, in the same tailnet.',
-        'Settings › Mobile app (⇧I): scan the QR code with the phone\'s camera.',
+        'Settings › Mobile app (⇧I) shows the QR code: scan it on the app\'s pairing screen, then confirm in the app. On the iPhone the Camera app opens it too; on Android scan it in the app, not with the camera app.',
       ],
     },
     agent: {
-      how: 'Android: point to the preview APK on the release android-preview (docs/android.md; Play Store comes later). iPhone: TestFlight when the team has it, else: Check that the Mac has Xcode with the iOS platform and xcodegen (`brew install xcodegen`); install what is missing (through `run_on_mac` on a server). The person plugs the phone in, unlocked, with Developer Mode on; then run `pnpm mobile:install` in their Taskdesk checkout on the Mac (`TASKDESK_TEAM=<their Apple team id>` and `TASKDESK_BUNDLE_ID=<a bundle id of theirs>` when the default one is taken; on a server add `TASKDESK_PAIR=skip`). Then get the pairing link (`GET /api/mobile/pair`) and show it as a QR code on a card (media). Push needs their own APNs key (`scripts/push-key.sh`, they type it).',
-      you: 'iPhone: TestFlight, or sign in to Xcode with your Apple ID, plug in the iPhone and allow Developer Mode; then scan the QR code',
+      how: 'Android: point to Google Play (dev.taskdesk.mobile), or without Play the APK on the release android-preview (docs/android.md). iPhone: TestFlight when the team has it, else: Check that the Mac has Xcode with the iOS platform and xcodegen (`brew install xcodegen`); install what is missing (through `run_on_mac` on a server). The person plugs the phone in, unlocked, with Developer Mode on; then run `pnpm mobile:install` in their Taskdesk checkout on the Mac (`TASKDESK_TEAM=<their Apple team id>` and `TASKDESK_BUNDLE_ID=<a bundle id of theirs>` when the default one is taken; on a server add `TASKDESK_PAIR=skip`). Then get the pairing link (`GET /api/mobile/pair`) and show it as a QR code on a card (media). Push needs their own APNs key (`scripts/push-key.sh`, they type it).',
+      you: 'Android: install the app from Google Play. iPhone: TestFlight, or sign in to Xcode with your Apple ID, plug in the iPhone and allow Developer Mode. Then scan the QR code on the app\'s pairing screen',
       check: 'The phone shows up (`GET /api/setup-items`: iphone done) and a test push arrives',
     },
   },
