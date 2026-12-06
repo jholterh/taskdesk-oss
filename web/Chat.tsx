@@ -349,7 +349,7 @@ function UserMsg({ text, author, label, voice, children }: { text: string; autho
           {voice.seconds > 6 && <i style={{ width: `${Math.min(70, 25 + voice.seconds * 2)}%` }} />}
         </div>
       )}
-      {media.length > 0 && <MediaList paths={media} />}
+      {media.length > 0 && <MediaList paths={media} tiles />}
       {other.map((f) => (
         <div key={f} className="msg-file" title={f}>
           {f.split("/").pop()}
@@ -414,10 +414,37 @@ function SharpImg({ src, alt, onOpen }: { src: string; alt: string; onOpen: (fro
   );
 }
 
-export function MediaList({ paths }: { paths: string[] }) {
+/** `tiles`: the person's own attachments, a row of small previews (like the composer's) instead of full-width ones. */
+export function MediaList({ paths, tiles }: { paths: string[]; tiles?: boolean }) {
   const [open, setOpen] = useState<number | null>(null);
   const [from, setFrom] = useState<DOMRect | null>(null);
   if (!paths.length) return null;
+  if (tiles)
+    return (
+      <div className="media-tiles">
+        {paths.map((p, i) => {
+          const name = p.split("/").pop() ?? p;
+          return isVideo(p) ? (
+            <video key={p} className="media-tile" src={mediaSrc(p)} controls preload="metadata" playsInline onLoadedMetadata={mediaLoaded} />
+          ) : (
+            <button
+              type="button"
+              key={p}
+              className="media-tile"
+              onClick={(e) => {
+                setFrom(e.currentTarget.getBoundingClientRect());
+                setOpen(i);
+              }}
+              data-tip={name}
+              aria-label={`Open ${name} full size`}
+            >
+              <img src={mediaSrc(p)} alt={name} onLoad={mediaLoaded} draggable={false} />
+            </button>
+          );
+        })}
+        {open !== null && <Lightbox paths={paths} start={open} from={from} onClose={() => setOpen(null)} />}
+      </div>
+    );
   return (
     <div className="media">
       {paths.map((p, i) => {

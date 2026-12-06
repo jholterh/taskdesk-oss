@@ -1,6 +1,7 @@
 import { useCallback, useRef, useState } from 'react';
 import { api, type Upload } from './api.ts';
 import { I } from './icons.tsx';
+import { Lightbox } from './Lightbox.tsx';
 
 type Item = { key: string; name: string; size: number; preview?: string; upload?: Upload; error?: string };
 
@@ -10,6 +11,8 @@ const kb = (n: number) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024)
 export function useAttachments() {
   const [items, setItems] = useState<Item[]>([]);
   const [dragging, setDragging] = useState(false);
+  // The composer's image open in the lightbox (its index among the images) and where its tile sits.
+  const [open, setOpen] = useState<{ i: number; from: DOMRect } | null>(null);
   const depth = useRef(0);
   const input = useRef<HTMLInputElement>(null);
   // Each upload's promise: a message can be sent before its uploads end (see `settled`).
@@ -28,14 +31,17 @@ export function useAttachments() {
     }
   }, []);
 
-  const remove = (key: string) =>
+  const remove = (key: string) => {
+    setOpen(null);
     setItems((list) => {
       const it = list.find((x) => x.key === key);
       if (it?.preview) URL.revokeObjectURL(it.preview);
       uploads.current.delete(key);
       return list.filter((x) => x.key !== key);
     });
+  };
   const clear = () => {
+    setOpen(null);
     items.forEach((it) => it.preview && URL.revokeObjectURL(it.preview));
     uploads.current.clear();
     setItems([]);
@@ -98,20 +104,48 @@ export function useAttachments() {
 
   const picker = <input ref={input} type="file" multiple hidden onChange={(e) => (add(e.target.files), (e.target.value = ''))} />;
 
+  // Images show as tiles like in the chat (a click opens them full size, numbered in order); other files as chips.
+  const images = items.filter((it) => it.preview);
   const chips = items.length ? (
     <div className="attach-row">
-      {items.map((it) => (
-        <span key={it.key} className={`attach ${it.error ? 'bad' : ''}`} title={it.error ?? it.upload?.path ?? 'Uploading…'}>
-          {it.preview ? <img src={it.preview} alt="" /> : <span className="attach-icon"><I.clip /></span>}
-          <span className="attach-text">
-            <span className="attach-name">{it.name}</span>
-            <span className="attach-meta">{it.error ? it.error : it.upload ? kb(it.size) : 'Uploading…'}</span>
+      {items.map((it) => {
+        const status = it.error ?? (it.upload ? kb(it.size) : 'Uploading…');
+        if (it.preview) {
+          const n = images.indexOf(it);
+          return (
+            <span key={it.key} className={`attach-tile${it.error ? ' bad' : ''}${it.upload || it.error ? '' : ' busy'}`}>
+              <button
+                type="button"
+                className="attach-tile-open"
+                onClick={(e) => setOpen({ i: n, from: e.currentTarget.getBoundingClientRect() })}
+                data-tip={`${it.name} · ${status}`}
+                aria-label={`Open ${it.name} full size`}
+              >
+                <img src={it.preview} alt="" draggable={false} />
+              </button>
+              <span className="attach-tile-n" aria-hidden="true">{n + 1}</span>
+              <button type="button" className="attach-tile-x" onClick={() => remove(it.key)} data-tip="Remove" aria-label={`Remove ${it.name}`}>
+                <I.close />
+              </button>
+            </span>
+          );
+        }
+        return (
+          <span key={it.key} className={`attach ${it.error ? 'bad' : ''}`} title={it.error ?? it.upload?.path ?? 'Uploading…'}>
+            <span className="attach-icon"><I.clip /></span>
+            <span className="attach-text">
+              <span className="attach-name">{it.name}</span>
+              <span className="attach-meta">{status}</span>
+            </span>
+            <button type="button" className="attach-x" onClick={() => remove(it.key)} aria-label={`Remove ${it.name}`}>
+              <I.close />
+            </button>
           </span>
-          <button type="button" className="attach-x" onClick={() => remove(it.key)} aria-label={`Remove ${it.name}`}>
-            <I.close />
-          </button>
-        </span>
-      ))}
+        );
+      })}
+      {open && images[open.i] && (
+        <Lightbox paths={images.map((it) => it.preview!)} names={images.map((it) => it.name)} start={open.i} from={open.from} onClose={() => setOpen(null)} />
+      )}
     </div>
   ) : null;
 
