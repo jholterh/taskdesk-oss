@@ -307,6 +307,8 @@ type Start = { text: string; mode: Mode; by: UserBy; askId?: string; who: string
 const placeStarts = new Map<string, Start>();
 /** Turns that already passed the placement (a wait that ended, Start now): runTurn runs them as they are. */
 const placeOk = new Set<string>();
+/** Turns whose placement is being decided now (it reads git): messages that come meanwhile, which go along. */
+const placing = new Map<string, Start[]>();
 
 /** Where this turn should run, or null when the placement does not apply (setting off, no computer, not on the server). */
 export async function placeDecision(task: Task, text: string): Promise<PlaceDecision | null> {
@@ -368,6 +370,7 @@ export function startHeld(taskId: string, toMac: string | null = null, note?: st
 export function dropHeld(taskId: string) {
   placeStarts.delete(taskId);
   placeOk.delete(taskId);
+  placing.delete(taskId);
   if (getTask(taskId)?.placeWait) updateTask(taskId, { placeWait: null });
 }
 
@@ -920,7 +923,22 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
   // or wait for room. Never a turn in the middle of work (the orchestrator's, a restart's, a scheduled run's).
   if (by === 'person' && !redelivered && !explain && !placeOk.delete(task0.id)) {
     if (placeStarts.has(task0.id) || task0.placeWait) return holdStart(task0, { text, mode, by, askId, who, evIds });
+    // A message that comes while the placement is being decided (no session yet, so `deliver` sends it here again)
+    // goes along with this turn instead of starting a second one.
+    const along = placing.get(task0.id);
+    if (along) return void along.push({ text, mode, by, askId, who, evIds });
+    placing.set(task0.id, []);
     const d = await placeDecision(task0, text).catch((e) => (console.error(`[${task0.id}] placement: ${String(e)}`), null));
+    const more = placing.get(task0.id);
+    placing.delete(task0.id);
+    if (!more) return; // stopped meanwhile (dropHeld)
+    if (more.length) {
+      text = [text, ...more.map((m) => m.text)].join('\n\n');
+      evIds = [...evIds, ...more.flatMap((m) => m.evIds)];
+      mode = more[more.length - 1].mode;
+      askId = more.findLast((m) => m.askId)?.askId ?? askId;
+    }
+    task0 = getTask(task0.id) ?? task0;
     if (d?.where === 'wait') return holdStart(task0, { text, mode, by, askId, who, evIds }, d.reason);
     if (d?.where === 'mac') task0 = moveToMac(task0.id, d.reason) ?? task0;
   }

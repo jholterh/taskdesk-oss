@@ -97,6 +97,23 @@ test('When the server is busy: the turn goes to the computer, with an activity r
   runner.stop(t.id);
 });
 
+test('a message while the placement is decided goes along with that turn, never a second turn', async () => {
+  const folder = placement.placementDeps.folder;
+  const waiting: (() => void)[] = [];
+  placement.placementDeps.folder = (p, c) => new Promise((r) => waiting.push(() => r(folder(p, c))));
+  const t = newTask();
+  void say(t.id, t.prompt);
+  await new Promise((r) => setTimeout(r, 50));
+  void say(t.id, 'and also the lint');
+  await new Promise((r) => setTimeout(r, 50));
+  for (const go of waiting) go();
+  await until(() => store.getTask(t.id)?.place === 'my-mac', 'moved to the computer');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(store.getEvents(t.id).filter((e) => e.kind === 'activity' && /^Moved to /.test(e.text)).length, 1, 'one move, one turn');
+  placement.placementDeps.folder = folder;
+  runner.stop(t.id);
+});
+
 test('a server with room keeps it; a task that needs the server stays', async () => {
   busy = false;
   const a = newTask();
