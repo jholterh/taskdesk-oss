@@ -1,7 +1,7 @@
 // The conversation of one task, laid out like Claude Code desktop.
 import { withFace } from "./botface.ts";
 import { deferSend, RefChips, useAttachments } from "./Attach.tsx";
-import { dropRef, insertRef, parseFileLine, refParts } from "./imagerefs.ts";
+import { deleteRef, dropRef, insertRef, parseFileLine, refParts } from "./imagerefs.ts";
 import { useVoice, VoiceBar, VoiceHead, VoiceMic, isVoiceKey } from "./Voice.tsx";
 import type { Recording } from "./voice.ts";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -2167,6 +2167,17 @@ export function Chat(props: {
               rows={Math.min(10, Math.max(1, draft.split("\n").length))}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
+                // An image label goes as a whole, like a chip (imagerefs.ts).
+                const ta = e.currentTarget;
+                if ((e.key === "Backspace" || e.key === "Delete") && ta.selectionStart === ta.selectionEnd && !e.altKey && !e.metaKey && !e.ctrlKey) {
+                  const r = deleteRef(ta.value, ta.selectionStart, e.key === "Backspace");
+                  if (r) {
+                    e.preventDefault();
+                    setDraft(r.text);
+                    requestAnimationFrame(() => composerRef.current?.setSelectionRange(r.caret, r.caret));
+                    return;
+                  }
+                }
                 if (
                   e.key === "Enter" &&
                   !e.shiftKey &&
@@ -2177,7 +2188,7 @@ export function Chat(props: {
                 }
               }}
             />
-            <RefChips target={composerRef} text={draft} />
+            <RefChips target={composerRef} text={draft} images={files.previews} />
             {/* The typed text and the files stay in view while recording: they go with the voice message. */}
             {voice.recording && <VoiceBar voice={voice} />}
             {voice.error && !voice.recording && <div className="voice-error">{voice.error}</div>}

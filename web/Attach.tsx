@@ -175,7 +175,8 @@ export function useAttachments(hooks: RefHooks = {}) {
 
   const overlay = dragging ? <div className="drop-overlay">Drop files to attach</div> : null;
 
-  return { add, items, ready, uploading, compose, settled, clear, dropProps, onPaste, pick, picker, chips, overlay };
+  const previews = images.map((it) => it.preview!);
+  return { add, items, ready, uploading, compose, settled, clear, dropProps, onPaste, pick, picker, chips, overlay, previews };
 }
 
 /**
@@ -196,17 +197,22 @@ export function deferSend(files: ReturnType<typeof useAttachments>, typed: strin
 const MIRROR = ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpacing', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft', 'borderTopWidth', 'borderLeftWidth', 'borderRightWidth', 'borderBottomWidth', 'textIndent', 'wordSpacing', 'tabSize'] as const;
 
 /**
- * "[image #n]" in the composer shows as a chip: a copy of the text lies over the textarea (same place, same wrapping,
- * clicks go through), invisible except for a tinted box behind each label. The textarea stays a plain textarea.
+ * "[image #n]" in the composer shows as a chip with the image's thumbnail, like Conductor's. The textarea stays a plain
+ * textarea (typing, the cursor, selection, undo, dictation work as before): while the text names an attached image, its
+ * own text turns transparent and a copy of it lies on top (same place, same wrapping, clicks go through) that draws the
+ * text and puts a chip over each label, exactly as wide as the label. A label split over two lines shows as tinted text.
+ * `images`: the attached images' previews, in their numbers' order.
  */
-export function RefChips({ target, text }: { target: React.RefObject<HTMLTextAreaElement | null>; text: string }) {
+export function RefChips({ target, text, images }: { target: React.RefObject<HTMLTextAreaElement | null>; text: string; images: string[] }) {
   const box = useRef<HTMLDivElement>(null);
   const parts = refParts(text);
-  const has = parts.some((p) => typeof p !== 'string');
+  const on = parts.some((p) => typeof p !== 'string' && images[p.n - 1]);
   useLayoutEffect(() => {
     const ta = target.current;
     const el = box.current;
-    if (!ta || !el) return;
+    if (!ta) return;
+    ta.classList.toggle('refs-on', on);
+    if (!on || !el) return () => ta.classList.remove('refs-on');
     const place = () => {
       const cs = getComputedStyle(ta);
       for (const k of MIRROR) el.style[k] = cs[k];
@@ -214,9 +220,11 @@ export function RefChips({ target, text }: { target: React.RefObject<HTMLTextAre
       el.style.borderColor = 'transparent';
       el.style.top = `${ta.offsetTop}px`;
       el.style.left = `${ta.offsetLeft}px`;
-      el.style.width = `${ta.offsetWidth}px`;
+      // Without a scrollbar the copy must wrap at the same width as the textarea's text.
+      el.style.width = `${ta.clientWidth + parseFloat(cs.borderLeftWidth) + parseFloat(cs.borderRightWidth)}px`;
       el.style.height = `${ta.offsetHeight}px`;
       el.scrollTop = ta.scrollTop;
+      for (const m of el.querySelectorAll('mark')) m.classList.toggle('split', m.getClientRects().length > 1);
     };
     place();
     const ro = new ResizeObserver(place);
@@ -226,12 +234,27 @@ export function RefChips({ target, text }: { target: React.RefObject<HTMLTextAre
     return () => {
       ro.disconnect();
       ta.removeEventListener('scroll', onScroll);
+      ta.classList.remove('refs-on');
     };
   });
-  if (!has) return null;
+  if (!on) return null;
   return (
     <div ref={box} className="ref-chips" aria-hidden="true">
-      {parts.map((p, i) => (typeof p === 'string' ? p : <mark key={i}>{`[image #${p.n}]`}</mark>))}
+      {parts.map((p, i) => {
+        if (typeof p === 'string') return p;
+        const label = `[image #${p.n}]`;
+        const src = images[p.n - 1];
+        if (!src) return label;
+        return (
+          <mark key={i}>
+            <span className="ref-label">{label}</span>
+            <span className="ref-chip">
+              <img src={src} alt="" />
+              {`image #${p.n}`}
+            </span>
+          </mark>
+        );
+      })}
       {/* A last line break in a textarea still makes a line: keep the copy as tall. */}
       {text.endsWith('\n') ? ' ' : null}
     </div>

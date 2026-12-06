@@ -45,3 +45,13 @@ export function refParts(text: string): Array<string | { n: number }> {
   if (last < text.length) out.push(text.slice(last));
   return out;
 }
+
+/** Backspace (`back`) or Delete right next to a label removes the whole label, like a chip; null: a normal key press. */
+export function deleteRef(text: string, caret: number, back: boolean): { text: string; caret: number } | null {
+  if (back) {
+    const m = /\[image #\d+\]$/.exec(text.slice(0, caret));
+    return m ? { text: text.slice(0, m.index) + text.slice(caret), caret: m.index } : null;
+  }
+  const m = /^\[image #\d+\]/.exec(text.slice(caret));
+  return m ? { text: text.slice(0, caret) + text.slice(caret + m[0].length), caret } : null;
+}

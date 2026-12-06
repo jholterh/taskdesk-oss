@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { dropRef, fileLine, insertRef, parseFileLine, refParts } from './imagerefs.ts';
+import { deleteRef, dropRef, fileLine, insertRef, parseFileLine, refParts } from './imagerefs.ts';
 
 test('insertRef puts the label at the cursor with spaces around it', () => {
   assert.deepEqual(insertRef('', 0, 1), { text: '[image #1] ', caret: 11 });
@@ -26,4 +26,11 @@ test('fileLine and parseFileLine round-trip, plain lines stay plain', () => {
 test('refParts splits text around labels', () => {
   assert.deepEqual(refParts('see [image #1] and [image #12].'), ['see ', { n: 1 }, ' and ', { n: 12 }, '.']);
   assert.deepEqual(refParts('plain'), ['plain']);
+});
+
+test('deleteRef takes a whole label next to the cursor, else leaves the key alone', () => {
+  assert.deepEqual(deleteRef('see [image #1] x', 14, true), { text: 'see  x', caret: 4 });
+  assert.deepEqual(deleteRef('see [image #12]', 4, false), { text: 'see ', caret: 4 });
+  assert.equal(deleteRef('see [image #1] x', 15, true), null);
+  assert.equal(deleteRef('plain', 5, true), null);
 });
