@@ -93,6 +93,8 @@ export type Task = {
   limitLogin?: boolean | null;
   /** On the person's Mac: since when the task waits for the Mac to connect again (runner.ts `waitForMac`). */
   macWait?: number | null;
+  /** A command of its agent waits for one of the server's heavy-job slots (heavy.ts); null or absent: none waits. */
+  heavyWait?: { since: number; label: string; inUse: number; slots: number } | null;
   /** Hidden until this time (Remind), then back in Needs input. */
   remindAt?: number | null;
   /** What happens when the reminder is due, besides coming back: the agent goes on with `reply` (a "remind" step or

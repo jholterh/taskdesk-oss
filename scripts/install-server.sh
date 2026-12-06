@@ -332,6 +332,10 @@ chown -R root:root "$KIT_DIR"
 chmod -R u+rwX,go+rX,go-w "$KIT_DIR"
 ln -sfn "$KIT_DIR/bin/taskdesk" /usr/local/bin/taskdesk
 install -m 0644 "$APP/deploy/taskdesk-gateway@.service" /etc/systemd/system/taskdesk-gateway@.service
+# Heavy-job slots (server/heavy.ts, kit/bin/heavy-slot): one folder every person's user can lock in, made again at
+# every boot. Not sticky on purpose: protected_regular refuses another user's lock file in a sticky folder.
+echo 'd /run/lock/taskdesk-heavy 0777 root root -' >/etc/tmpfiles.d/taskdesk-heavy.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/taskdesk-heavy.conf 2>/dev/null || install -d -m 0777 /run/lock/taskdesk-heavy
 ok "kit in $KIT_DIR ($kit_changes changed), taskdesk on the PATH"
 if systemd_up; then
   systemctl daemon-reload
