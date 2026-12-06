@@ -1,0 +1,90 @@
+# shellcheck shell=bash
+# Heavy-job slots: at most N heavy commands (tsc, eslint, vitest, next build, playwright, ...) run at once on this
+# server, across every task and every person's Linux user. Sourced in front of the command, not run:
+#
+#   . /opt/taskdesk/kit/bin/heavy-slot <slots> <max-wait-seconds> <label> && { <command>
+#   }; rc=$?; td_heavy_release; (exit $rc)
+#
+# Taskdesk's Bash hook (server/heavy.ts) writes that around a heavy command by itself; an agent never types it.
+# A slot is an flock on <dir>/slot.<n>: held by the shell (and every process it starts, also ones in the background)
+# until td_heavy_release or the shell ends, also when it is killed. While the shell waits it writes wait.<pid>, while
+# it holds a slot run.<pid> (one line: task, since, label), so Taskdesk can show "Waiting for a heavy-job slot".
+# No flock (macOS) or no usable folder: the command runs at once.
+# After <max-wait-seconds> without a free slot it gives up with exit 75 and a note; the agent runs it again later.
+
+td_heavy_slots=${1:-2}
+td_heavy_wait=${2:-480}
+td_heavy_label=${3:-heavy command}
+td_heavy_dir=${TASKDESK_HEAVY_DIR:-/run/lock/taskdesk-heavy}
+td_heavy_fd=
+
+td_heavy_release() {
+  if [ -n "$td_heavy_fd" ]; then exec {td_heavy_fd}>&-; fi
+  td_heavy_fd=
+  rm -f "$td_heavy_dir/run.$$" "$td_heavy_dir/wait.$$" 2>/dev/null
+  return 0
+}
+
+td_heavy_mark() { # kind
+  # One line: task id, since (epoch seconds), label. Mode 0666: another person's shell may clean it up.
+  (umask 0 && printf '%s\t%s\t%s\n' "${TASKDESK_TASK:-}" "$(date +%s)" "${td_heavy_label//[$'\t\n']/ }" >"$td_heavy_dir/$1.$$") 2>/dev/null || true
+}
+
+td_heavy_try() {
+  local i=1 f
+  while [ "$i" -le "$td_heavy_slots" ]; do
+    f="$td_heavy_dir/slot.$i"
+    [ -e "$f" ] || (umask 0 && : >>"$f") 2>/dev/null
+    if [ -w "$f" ] && exec {td_heavy_fd}>>"$f"; then
+      if flock -n "$td_heavy_fd"; then return 0; fi
+      exec {td_heavy_fd}>&-
+    fi
+    td_heavy_fd=
+    i=$((i + 1))
+  done
+  return 1
+}
+
+td_heavy_holders() {
+  local f pid task since label
+  for f in "$td_heavy_dir"/run.*; do
+    [ -f "$f" ] || continue
+    pid=${f##*.}
+    [ -d "/proc/$pid" ] || continue
+    IFS=$'\t' read -r task since label <"$f" || true
+    printf '  - %s (task %s, for %ss)\n' "$label" "${task:-?}" "$(($(date +%s) - ${since:-0}))"
+  done
+}
+
+td_heavy_acquire() {
+  command -v flock >/dev/null 2>&1 || return 0
+  # Not sticky (1777) on purpose: the kernel's protected_regular refuses to open another user's file in a sticky
+  # folder, and every person's user shares these slots.
+  [ -d "$td_heavy_dir" ] || (umask 0 && mkdir -p "$td_heavy_dir") 2>/dev/null
+  [ -d "$td_heavy_dir" ] && [ -w "$td_heavy_dir" ] || return 0
+  case $td_heavy_slots in '' | *[!0-9]* | 0) return 0 ;; esac
+  if td_heavy_try; then
+    td_heavy_mark run
+    return 0
+  fi
+  local start=$SECONDS
+  td_heavy_mark wait
+  {
+    echo "Taskdesk: all $td_heavy_slots heavy-job slots of this server are in use, so \"$td_heavy_label\" waits for one (at most ${td_heavy_wait}s). Running now:"
+    td_heavy_holders
+  } >&2
+  while [ $((SECONDS - start)) -lt "$td_heavy_wait" ]; do
+    sleep 2
+    if td_heavy_try; then
+      rm -f "$td_heavy_dir/wait.$$" 2>/dev/null
+      td_heavy_mark run
+      echo "Taskdesk: got a heavy-job slot after $((SECONDS - start))s." >&2
+      return 0
+    fi
+  done
+  rm -f "$td_heavy_dir/wait.$$" 2>/dev/null
+  echo "Taskdesk: no heavy-job slot became free within ${td_heavy_wait}s, so \"$td_heavy_label\" did not run. Do other work and run it again later (or with run_in_background)." >&2
+  return 75
+}
+
+td_heavy_acquire
