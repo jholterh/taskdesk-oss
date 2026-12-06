@@ -8,6 +8,7 @@ import android.widget.VideoView
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -154,7 +155,9 @@ private fun RefChip(path: String, n: Int, onClick: () -> Unit) {
     val loader = LocalMedia.current
     val img by produceState<ImageBitmap?>(null, path) { value = loader.image(path, 1024) }
     Row(
-        Modifier.fillMaxSize().padding(horizontal = 1.dp).clip(RoundedCornerShape(6.dp)).background(p.surfaceStrong).clickable(onClick = onClick).padding(horizontal = 4.dp),
+        // The card colour with a hairline, so the chip stands out from the bubble.
+        Modifier.fillMaxSize().padding(horizontal = 1.dp).clip(RoundedCornerShape(6.dp)).background(p.surface)
+            .border(1.dp, p.inkFaint.copy(alpha = 0.35f), RoundedCornerShape(6.dp)).clickable(onClick = onClick).padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(width = 16.dp, height = 12.dp).clip(RoundedCornerShape(2.dp)).background(p.line)) {

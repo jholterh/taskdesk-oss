@@ -1698,6 +1698,7 @@ struct RefText: View {
     @EnvironmentObject var store: Store
     @State private var thumbs: [Int: UIImage] = [:]
     @State private var open: Int?
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         rendered
@@ -1719,28 +1720,53 @@ struct RefText: View {
 
     private var rendered: Text {
         let a = Markdown.inline(Attachments.refMarkdown(text, numbers: Set(refs.keys)))
+        // A chip is three pieces in the line: a left cap with the thumbnail, the label (tappable link) and a right cap,
+        // all on the card colour, so it stands out from the bubble like a chip. The caps are as tall as the label's
+        // background (the body font's line) and sit on its descender.
+        let font = UIFont.preferredFont(forTextStyle: .body)
+        let fill = UIColor(Palette.surface).resolvedColor(with: UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light))
+        let edge = UIColor(Palette.inkFaint).withAlphaComponent(0.35).resolvedColor(with: UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light))
         var out = Text("")
         for run in a.runs {
             guard let url = run.link, url.scheme == Attachments.refScheme, let n = Int(url.host() ?? "") else {
                 out = out + Text(AttributedString(a[run.range]))
                 continue
             }
-            var label = AttributedString("\u{2009}image #\(n)\u{2009}")
+            var label = AttributedString("image #\(n)")
             label.link = url
-            label.backgroundColor = Palette.surfaceStrong
-            label.font = .footnote.weight(.medium)
-            let thumb = thumbs[n].map { Text(Image(uiImage: $0)) } ?? Text(Image(systemName: "photo")).font(.footnote)
-            out = out + thumb.baselineOffset(-2) + Text(label)
+            label.backgroundColor = Palette.surface
+            label.foregroundColor = Palette.ink
+            let left = Self.cap(thumb: thumbs[n], height: font.lineHeight, fill: fill, edge: edge, left: true)
+            let right = Self.cap(thumb: nil, height: font.lineHeight, fill: fill, edge: edge, left: false)
+            out = out + Text(Image(uiImage: left)).baselineOffset(font.descender) + Text(label) + Text(Image(uiImage: right)).baselineOffset(font.descender)
         }
         return out
     }
 
-    /// The thumbnail in the line: 18 × 14 pt, cropped to fill, rounded.
+    /// One end of a chip: rounded on its outer side. The left end carries the thumbnail (a grey box while it loads).
+    static func cap(thumb: UIImage?, height: CGFloat, fill: UIColor, edge: UIColor, left: Bool) -> UIImage {
+        let size = CGSize(width: left ? 27 : 5, height: height)
+        let r: CGFloat = 6
+        return UIGraphicsImageRenderer(size: size).image { _ in
+            let rect = CGRect(origin: .zero, size: size)
+            // A rounded rect wider than the cap, cut at the inner side, so only the outer corners are round.
+            let body = left ? CGRect(x: 0.5, y: 0.5, width: size.width + r, height: size.height - 1)
+                            : CGRect(x: -r, y: 0.5, width: size.width + r - 0.5, height: size.height - 1)
+            UIBezierPath(rect: rect).addClip()
+            let path = UIBezierPath(roundedRect: body, cornerRadius: r)
+            fill.setFill(); path.fill()
+            guard left else { return }
+            let box = CGRect(x: 5, y: (size.height - 14) / 2, width: 18, height: 14)
+            UIBezierPath(roundedRect: box, cornerRadius: 3).addClip()
+            if let thumb { thumb.draw(in: box) } else { edge.setFill(); UIRectFill(box) }
+        }
+    }
+
+    /// The thumbnail in the chip: 18 × 14 pt, cropped to fill.
     static func thumb(_ img: UIImage) -> UIImage {
         let size = CGSize(width: 18, height: 14)
         guard img.size.width > 0, img.size.height > 0 else { return img }
         return UIGraphicsImageRenderer(size: size).image { _ in
-            UIBezierPath(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: 3).addClip()
             let s = max(size.width / img.size.width, size.height / img.size.height)
             let w = img.size.width * s, h = img.size.height * s
             img.draw(in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
