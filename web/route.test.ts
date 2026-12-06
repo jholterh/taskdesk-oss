@@ -22,7 +22,7 @@ test("old #settings= links open their section", () => {
   assert.deepEqual(parseRoute("#settings=accounts"), { page: "settings", section: "accounts" });
 });
 
-test("the old iPhone section address opens the mobile app section", () => {
+test("the old iPhone section address opens the phone app section", () => {
   for (const h of ["#settings=iphone", "#/settings/iphone"]) assert.deepEqual(parseRoute(h), { page: "settings", section: "phone" }, h);
   assert.equal(routeHash(parseRoute("#settings=iphone")), "#/settings/phone");
 });
