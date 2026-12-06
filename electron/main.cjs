@@ -975,6 +975,8 @@ function menu() {
     item('Settings…', 'settings', 'Cmd+,'),
     item('Switch Claude Account…', 'account', 'Shift+A', true),
     item('WhatsApp…', 'whatsapp', 'Shift+H', true),
+    // Every task on this computer moves to the server before the lid closes (server/closing.ts).
+    item('I\'m Closing My Computer…', 'closing-computer'),
   ];
   const template = [
     ...(MAC ? [] : [{
