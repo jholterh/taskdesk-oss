@@ -1679,6 +1679,32 @@ enum Attachments {
 
     /// The scheme of an image label's link inside a message ("taskdesk-image://2").
     static let refScheme = "taskdesk-image"
+    /// One piece of a message with image chips: a word with its spaces (keeps its Markdown styling), a line break, or a chip.
+    enum RefPiece: Equatable { case text(AttributedString), lineBreak, chip(Int) }
+
+    /// The rendered text cut into words, line breaks and the chips of the image links `refMarkdown` made.
+    static func refPieces(_ a: AttributedString) -> [RefPiece] {
+        var out: [RefPiece] = []
+        for run in a.runs {
+            if let url = run.link, url.scheme == refScheme, let n = Int(url.host() ?? "") { out.append(.chip(n)); continue }
+            let part = a[run.range]
+            var start = part.startIndex
+            var i = part.startIndex
+            var inSpaces = false
+            func flush(_ end: AttributedString.Index) { if start < end { out.append(.text(AttributedString(part[start..<end]))) }; start = end }
+            while i < part.endIndex {
+                let c = part.characters[i]
+                let next = part.characters.index(after: i)
+                if c == "\n" { flush(i); out.append(.lineBreak); start = next; inSpaces = false }
+                else if c == " " { inSpaces = true }
+                else if inSpaces { flush(i); inSpaces = false }
+                i = next
+            }
+            flush(part.endIndex)
+        }
+        return out
+    }
+
     /// The text with each "[image #n]" of an attached image as a Markdown link, so it becomes one tappable run.
     static func refMarkdown(_ body: String, numbers: Set<Int>) -> String {
         body.replacing(#/\[image #(\d+)\]/#) { m in
@@ -1688,8 +1714,9 @@ enum Attachments {
     }
 }
 
-/// A sent message's text with each "[image #n]" as a chip: the image's thumbnail and "image #n", like the web and
-/// Conductor. A tap on the label opens that image full screen among the message's media.
+/// A sent message's text with each "[image #n]" as a chip: the image's thumbnail and "image #n" on the card colour with
+/// a hairline, like the web and Conductor. A tap on a chip opens that image full screen among the message's media.
+/// Text cannot hold a view, so the words and chips flow in lines of their own (`WordFlow`).
 struct RefText: View {
     let text: String
     let refs: [Int: String]
@@ -1698,83 +1725,98 @@ struct RefText: View {
     @EnvironmentObject var store: Store
     @State private var thumbs: [Int: UIImage] = [:]
     @State private var open: Int?
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        rendered
-            .environment(\.openURL, OpenURLAction { url in
-                guard url.scheme == Attachments.refScheme else { return LinkOpening.handle(url) }
-                if let n = Int(url.host() ?? ""), let p = refs[n], let i = paths.firstIndex(of: p) { open = i }
-                return .handled
-            })
-            .fullScreenCover(item: Binding(get: { open.map(Opened.init) }, set: { open = $0?.id })) { o in
-                MediaViewer(paths: paths, index: o.id)
-            }
-            .task(id: refs) {
-                guard let api = store.api else { return }
-                for (n, p) in refs.sorted(by: { $0.key < $1.key }) where thumbs[n] == nil {
-                    if let img = await MediaCache.image(p, api: api) { thumbs[n] = Self.thumb(img) }
+        WordFlow {
+            ForEach(Array(Attachments.refPieces(Markdown.inline(Attachments.refMarkdown(text, numbers: Set(refs.keys)))).enumerated()), id: \.offset) { _, piece in
+                switch piece {
+                case let .text(t): Text(t)
+                case .lineBreak: Color.clear.frame(width: 0, height: 0).layoutValue(key: LineBreakKey.self, value: true)
+                case let .chip(n): chip(n)
                 }
             }
+        }
+        .environment(\.openURL, OpenURLAction { LinkOpening.handle($0) })
+        .fullScreenCover(item: Binding(get: { open.map(Opened.init) }, set: { open = $0?.id })) { o in
+            MediaViewer(paths: paths, index: o.id)
+        }
+        .task(id: refs) {
+            guard let api = store.api else { return }
+            for (n, p) in refs.sorted(by: { $0.key < $1.key }) where thumbs[n] == nil {
+                if let img = await MediaCache.image(p, api: api) { thumbs[n] = img }
+            }
+        }
     }
 
-    private var rendered: Text {
-        let a = Markdown.inline(Attachments.refMarkdown(text, numbers: Set(refs.keys)))
-        // A chip is three pieces in the line: a left cap with the thumbnail, the label (tappable link) and a right cap,
-        // all on the card colour, so it stands out from the bubble like a chip.
-        let font = UIFont.preferredFont(forTextStyle: .body)
-        let fill = UIColor(Palette.surface).resolvedColor(with: UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light))
-        let edge = UIColor(Palette.inkFaint).withAlphaComponent(0.35).resolvedColor(with: UITraitCollection(userInterfaceStyle: scheme == .dark ? .dark : .light))
-        var out = Text("")
-        for run in a.runs {
-            guard let url = run.link, url.scheme == Attachments.refScheme, let n = Int(url.host() ?? "") else {
-                out = out + Text(AttributedString(a[run.range]))
-                continue
+    private func chip(_ n: Int) -> some View {
+        Button {
+            if let p = refs[n], let i = paths.firstIndex(of: p) { open = i }
+        } label: {
+            HStack(spacing: 4) {
+                Group {
+                    if let img = thumbs[n] { Image(uiImage: img).resizable().scaledToFill() } else { Palette.surfaceStrong }
+                }
+                .frame(width: 18, height: 14)
+                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                Text("image #\(n)").font(.subheadline.weight(.medium))
             }
-            var label = AttributedString("image #\(n)")
-            label.link = url
-            label.backgroundColor = Palette.surface
-            label.foregroundColor = Palette.ink
-            // SwiftUI paints a run's background about 3.7 pt taller than the font's line, mostly above it (measured in
-            // the simulator); the caps take the same box so the chip is one shape.
-            let h = font.lineHeight + 3.7, off = font.descender - 0.6
-            let left = Self.cap(thumb: thumbs[n], height: h, fill: fill, edge: edge, left: true)
-            let right = Self.cap(thumb: nil, height: h, fill: fill, edge: edge, left: false)
-            out = out + Text(Image(uiImage: left)).baselineOffset(off) + Text(label) + Text(Image(uiImage: right)).baselineOffset(off)
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Palette.inkFaint.opacity(0.35), lineWidth: 1))
+            .padding(.horizontal, 1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Image \(n)")
+        .accessibilityHint("Opens the image full screen")
+    }
+    private struct Opened: Identifiable { let id: Int }
+}
+
+/// Marks a forced line break in a `WordFlow`.
+struct LineBreakKey: LayoutValueKey { static let defaultValue = false }
+
+/// Words and chips in lines like text: each piece goes on the line while it fits, lines sit on their text baseline.
+struct WordFlow: Layout {
+    var lineSpacing: CGFloat = 2
+
+    private struct Row { var items: [(index: Int, size: CGSize, ascent: CGFloat)] = []; var width: CGFloat = 0; var ascent: CGFloat = 0; var descent: CGFloat = 0 }
+
+    private func rows(_ subviews: Subviews, width: CGFloat) -> [Row] {
+        var out: [Row] = [Row()]
+        for (i, v) in subviews.enumerated() {
+            if v[LineBreakKey.self] { out.append(Row()); continue }
+            var size = v.sizeThatFits(.unspecified)
+            if size.width > width { size = v.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
+            if out[out.count - 1].width + size.width > width, !out[out.count - 1].items.isEmpty { out.append(Row()) }
+            let d = v.dimensions(in: ProposedViewSize(size))
+            let ascent = d[VerticalAlignment.firstTextBaseline]
+            var r = out[out.count - 1]
+            r.items.append((i, size, ascent))
+            r.width += size.width
+            r.ascent = max(r.ascent, ascent)
+            r.descent = max(r.descent, size.height - ascent)
+            out[out.count - 1] = r
         }
         return out
     }
 
-    /// One end of a chip: rounded on its outer side. The left end carries the thumbnail (a grey box while it loads).
-    static func cap(thumb: UIImage?, height: CGFloat, fill: UIColor, edge: UIColor, left: Bool) -> UIImage {
-        let size = CGSize(width: left ? 27 : 5, height: height)
-        let r: CGFloat = 6
-        return UIGraphicsImageRenderer(size: size).image { _ in
-            let rect = CGRect(origin: .zero, size: size)
-            // A rounded rect wider than the cap, cut at the inner side, so only the outer corners are round.
-            let body = left ? CGRect(x: 0, y: 0, width: size.width + r, height: size.height)
-                            : CGRect(x: -r, y: 0, width: size.width + r, height: size.height)
-            UIBezierPath(rect: rect).addClip()
-            let path = UIBezierPath(roundedRect: body, cornerRadius: r)
-            fill.setFill(); path.fill()
-            guard left else { return }
-            let box = CGRect(x: 5, y: (size.height - 14) / 2, width: 18, height: 14)
-            UIBezierPath(roundedRect: box, cornerRadius: 3).addClip()
-            if let thumb { thumb.draw(in: box) } else { edge.setFill(); UIRectFill(box) }
-        }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let rs = rows(subviews, width: proposal.width ?? .infinity)
+        let h = rs.reduce(0) { $0 + $1.ascent + $1.descent } + lineSpacing * CGFloat(max(0, rs.count - 1))
+        return CGSize(width: rs.map(\.width).max() ?? 0, height: h)
     }
 
-    /// The thumbnail in the chip: 18 × 14 pt, cropped to fill.
-    static func thumb(_ img: UIImage) -> UIImage {
-        let size = CGSize(width: 18, height: 14)
-        guard img.size.width > 0, img.size.height > 0 else { return img }
-        return UIGraphicsImageRenderer(size: size).image { _ in
-            let s = max(size.width / img.size.width, size.height / img.size.height)
-            let w = img.size.width * s, h = img.size.height * s
-            img.draw(in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for r in rows(subviews, width: bounds.width) {
+            var x = bounds.minX
+            for it in r.items {
+                subviews[it.index].place(at: CGPoint(x: x, y: y + r.ascent - it.ascent), proposal: ProposedViewSize(it.size))
+                x += it.size.width
+            }
+            y += r.ascent + r.descent + lineSpacing
         }
     }
-    private struct Opened: Identifiable { let id: Int }
 }
 
 struct MediaList: View {

@@ -17,4 +17,16 @@ final class AttachmentsTests: XCTestCase {
         let a = Markdown.inline(Attachments.refMarkdown("**see** [image #2]", numbers: [2]))
         XCTAssertEqual(a.runs.compactMap(\.link).map(\.absoluteString), ["taskdesk-image://2"])
     }
+
+    func testRefPiecesCutWordsAndChips() {
+        let a = Markdown.inline(Attachments.refMarkdown("see [image #1] now\nok", numbers: [1]))
+        let words = Attachments.refPieces(a).map { p -> String in
+            switch p {
+            case let .text(t): return String(t.characters)
+            case .lineBreak: return "⏎"
+            case let .chip(n): return "#\(n)"
+            }
+        }
+        XCTAssertEqual(words, ["see ", "#1", " ", "now", "⏎", "ok"])
+    }
 }
