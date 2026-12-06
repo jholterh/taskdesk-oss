@@ -74,6 +74,8 @@ export function register(router: Router) {
       // "I'm closing my computer": every task there moves to the server (closeComputer in runner.ts). Answers at once
       // with how many; the moves go on behind (each task's chat shows its own).
       if (parts[2] === 'closing') {
+        // The person's own click (the app, the menu, the mobile app): it stops agents and pushes their folders.
+        if (agent) return json(res, 403, { error: 'Only the person can do this: ⇧D › I\'m closing my computer.' });
         const person = ctx.person;
         const moving = listTasks().filter((t) => t.place === MAC_PLACE && (t.owner ?? null) === person && t.status !== 'archived' && !t.incognito);
         const working = moving.filter((t) => t.status === 'working').length;

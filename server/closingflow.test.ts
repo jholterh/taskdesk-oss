@@ -92,20 +92,86 @@ const onMac = path.join(dir, 'repo');
 test('an idle task: its work left on the computer is pushed, it moves to the server and starts nothing', async () => {
   git(dir, 'init', '-q', '--bare', '-b', 'main', origin);
   git(dir, 'clone', '-q', origin, onMac);
+  git(onMac, 'checkout', '-q', '-b', 'main');
+  fs.writeFileSync(path.join(onMac, 'a.txt'), 'start\n');
+  git(onMac, 'add', '-A');
+  git(onMac, 'commit', '-q', '-m', 'start');
+  git(onMac, 'push', '-q', '-u', 'origin', 'main');
   git(onMac, 'checkout', '-q', '-b', 'feat');
   fs.writeFileSync(path.join(onMac, 'a.txt'), 'half done\n');
+  fs.writeFileSync(path.join(onMac, 'notes.txt'), 'not tracked\n');
   const t = newTask();
   store.updateTask(t.id, { place: 'my-mac', sessionId: 's1', sessionPlace: 'my-mac', status: 'input', pending: 'reply' });
   const res = await runner.closeComputer('ann');
   assert.equal(res.length, 1);
-  assert.deepEqual(res[0].wip, { kind: 'pushed', branch: `taskdesk/wip-${t.id}` });
-  assert.equal(git(origin, 'show', `taskdesk/wip-${t.id}:a.txt`), 'half done');
-  assert.equal(git(onMac, 'status', '--porcelain'), '?? a.txt', 'the checkout is as it was');
+  const w = res[0].wip;
+  assert.equal(w.kind, 'pushed');
+  assert.match(w.branch!, new RegExp(`^taskdesk/wip-${t.id}-\\d{8}-\\d{6}$`));
+  assert.equal(w.untracked, 1);
+  assert.equal(git(origin, 'show', `${w.branch}:a.txt`), 'half done');
+  assert.equal(git(onMac, 'status', '--porcelain'), 'M a.txt\n?? notes.txt', 'the checkout is as it was (unstaged change, untracked file)');
   const now = store.getTask(t.id)!;
   assert.equal(now.place, undefined);
   assert.equal(now.status, 'input', 'an idle task stays idle');
   assert.ok(store.getEvents(t.id).some((e) => e.kind === 'activity' && /Moved to .*closing the computer/.test(e.text)));
-  assert.ok(texts(t.id).some((x) => x.includes(`to the branch \`taskdesk/wip-${t.id}\``)));
+  assert.ok(texts(t.id).some((x) => x.includes(`to the branch \`${w.branch}\``) && /1 new file that git does not track yet stays there/.test(x)));
+  // Closing again later (the task went back to the computer): a branch of its own, no clash with the first.
+  store.updateTask(t.id, { place: 'my-mac', sessionPlace: 'my-mac' });
+  fs.writeFileSync(path.join(onMac, 'a.txt'), 'more\n');
+  await new Promise((r) => setTimeout(r, 1100));
+  const again = await runner.closeComputer('ann');
+  assert.equal(again[0].wip.kind, 'pushed');
+  assert.notEqual(again[0].wip.branch, w.branch);
+});
+
+test('only the person closes the computer, never an agent', async () => {
+  const { register } = await import('./routes/mac.ts');
+  let handler: ((ctx: never, req: never, res: never, url: URL) => Promise<unknown>) | null = null;
+  register({ add: (h: never) => (handler = h) } as never);
+  const call = async (ctx: Record<string, unknown>) => {
+    const req = Object.assign(new (await import('node:stream')).PassThrough(), { method: 'POST', url: '/api/mac/closing', headers: { 'content-type': 'application/json' } });
+    req.end('{}');
+    let status = 0;
+    const res = { writeHead: (s: number) => ((status = s), res), setHeader: () => {}, end: () => {}, statusCode: 0 };
+    await handler!({ person: 'ann', ...ctx } as never, req as never, res as never, new URL('http://x/api/mac/closing'));
+    return status || res.statusCode;
+  };
+  const t = newTask();
+  store.updateTask(t.id, { place: 'my-mac', status: 'input', pending: 'reply' });
+  assert.equal(await call({ actor: { kind: 'agent', person: 'ann', taskId: t.id } }), 403);
+  assert.equal(await call({ actor: { kind: 'person', person: 'ann' }, via: t.id }), 403, 'a person call an agent made for them');
+  assert.equal(store.getTask(t.id)?.place, 'my-mac', 'nothing moved');
+  assert.equal(await call({ actor: { kind: 'person', person: 'ann' } }), 200);
+  await until(() => store.getTask(t.id)?.place === undefined, 'moved by the person');
+});
+
+test('a message during the move waits and starts on the server; two close requests run once', async () => {
+  // The push takes a moment (a pre-push hook on the computer): the message comes while the task is moving.
+  fs.writeFileSync(path.join(onMac, '.git', 'hooks', 'pre-push'), '#!/bin/sh\nsleep 2\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(onMac, 'a.txt'), 'during\n');
+  const t = newTask();
+  store.updateTask(t.id, { place: 'my-mac', sessionId: 's2', sessionPlace: 'my-mac', status: 'input', pending: 'reply' });
+  const p1 = runner.closeComputer('ann');
+  const p2 = runner.closeComputer('ann');
+  assert.equal(p1, p2, 'the second request joins the first');
+  await new Promise((r) => setTimeout(r, 500));
+  await say(t.id, 'also fix the docs');
+  assert.equal(runner.isRunning(t.id), false, 'no turn on the computer');
+  assert.equal(store.getTask(t.id)?.place, 'my-mac', 'still moving');
+  let placeAtStart: string | undefined = 'not started';
+  const watch = setInterval(() => {
+    if (runner.isRunning(t.id) && placeAtStart === 'not started') placeAtStart = store.getTask(t.id)?.place;
+  }, 10);
+  const res = await p1;
+  assert.equal(res.filter((r) => r.taskId === t.id).length, 1);
+  await until(() => placeAtStart !== 'not started' || store.getEvents(t.id).some((e) => e.kind === 'error' || (e.kind === 'status' && /account|Claude/.test(e.text) && e.at > Date.now() - 5000)), 'the held turn started');
+  clearInterval(watch);
+  assert.ok(placeAtStart === undefined || placeAtStart === 'not started', 'it started on the server');
+  assert.equal(store.getTask(t.id)?.place, undefined);
+  assert.equal(texts(t.id).filter((x) => /is closing the computer now/.test(x)).length, 0, 'an idle task gets no closing note');
+  assert.equal(texts(t.id).filter((x) => /It goes on here now/.test(x)).length, 1);
+  fs.rmSync(path.join(onMac, '.git', 'hooks', 'pre-push'));
+  runner.stop(t.id);
 });
 
 test('while closing, no new turn goes to the computer', async () => {
