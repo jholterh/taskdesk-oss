@@ -54,7 +54,7 @@ function loadDevices(): Device[] {
 /** The devices pushes go to: not the muted ones. */
 const liveDevices = () => loadDevices().filter((d) => !d.muted);
 
-/** The person's paired phones (muted ones too): the setup checklist's "Mobile app" item. */
+/** The person's paired phones (muted ones too): the setup checklist's "Phone app" item. */
 export const phonesOf = (person: string | null) => loadDevices().filter((d) => d.person === person);
 
 // A phone that paired but sent no push token (notifications off, a build without push) still talks to the phone

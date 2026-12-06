@@ -479,7 +479,7 @@ export function App() {
   const macOpen = settings === "mac";
   const setMacOpen = useMemo(() => opener("mac"), []); // eslint-disable-line react-hooks/exhaustive-deps
   const macPage = useMac();
-  // ⇧I: pair the mobile app, iPhone or Android (a QR code of my pairing link), from any browser.
+  // ⇧I: pair the phone app, iPhone or Android (a QR code of my pairing link), from any browser.
   const pairOpen = settings === "phone";
   const setPairOpen = useMemo(() => opener("phone"), []); // eslint-disable-line react-hooks/exhaustive-deps
   const [brokenLogins, setBrokenLogins] = useState(0);
@@ -2677,7 +2677,7 @@ export function App() {
       },
       {
         id: "pair-iphone",
-        label: "Pair the mobile app…",
+        label: "Pair phone…",
         group: "Taskdesk",
         keys: "⇧ I",
         when: has("iphone", caps),
@@ -3230,7 +3230,7 @@ export function App() {
       : [{ id: "connectors" as const, label: "Connectors per folder", group: "Access", keys: "⇧M" }]),
     ...(server ? [{ id: "passwords" as const, label: "Passwords", group: "Access" }] : []),
     ...(server ? [{ id: "mac" as const, label: "Your computer", group: "Devices", keys: "⇧D", state: macPage?.side === "server" && macPage.pending ? "Wants to connect" : macState, warn: macPage?.side === "server" && !!macPage.pending }] : []),
-    ...(has("iphone", caps) ? [{ id: "phone" as const, label: "Mobile app", group: "Devices", keys: "⇧I" }] : []),
+    ...(has("iphone", caps) ? [{ id: "phone" as const, label: "Phone app", group: "Devices", keys: "⇧I" }] : []),
     ...(waOn ? [{ id: "whatsapp" as const, label: "WhatsApp", group: "Devices", keys: "⇧H", state: wa ? waStateText(wa).text : undefined, warn: !!wa?.linked && wa.state !== "connected" && wa.state !== "connecting" }] : []),
     ...(has("browser", caps) ? [{ id: "browser" as const, label: server ? "Server browser" : "Taskdesk Chrome", group: "Devices", keys: "⇧B" }] : []),
   ];
@@ -3364,8 +3364,8 @@ export function App() {
                 <BrowserNotify onChange={setNotifyOn} />
               )}
               {caps.push && (
-                <SetRow label="Mobile app" tip="Push notifications go to the mobile app; it has its own switch">
-                  <span className="muted">Mobile app › Settings › Notifications</span>
+                <SetRow label="Phone app" tip="Push notifications go to the phone app; it has its own switch">
+                  <span className="muted">Phone app › Settings › Notifications</span>
                 </SetRow>
               )}
             </SetGroup>
