@@ -70,8 +70,9 @@ function wipFunction(taskId: string, message: string): string {
     `  ok=1; [ -s "$mine" ] && { GIT_INDEX_FILE="$t" git add -u --pathspec-from-file="$mine" --pathspec-file-nul >/dev/null 2>&1 || ok=0; }`,
     `  rm -f "$mine"`,
     `else`,
-    // No index yet (a fresh clone of an empty repository): git makes a new one, never from an empty file.
-    `  cp "$(git rev-parse --git-path index)" "$t" 2>/dev/null || rm -f "$t"`,
+    // No index yet (a fresh clone of an empty repository): git makes a new one, never from an empty file. `-p` keeps
+    // the index's own time, so git still reads a file changed in the same second as the index ("racily clean").
+    `  cp -p "$(git rev-parse --git-path index)" "$t" 2>/dev/null || rm -f "$t"`,
     `  ok=1; GIT_INDEX_FILE="$t" git add -u >/dev/null 2>&1 || ok=0`,
     `fi`,
     `[ "$ok" = 1 ] && tree=$(GIT_INDEX_FILE="$t" git write-tree 2>/dev/null) || { rm -f "$t"; echo "failed git add"; exit 0; }`,
