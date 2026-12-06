@@ -195,8 +195,8 @@ def png(path, w, h, color):
     rows = b''.join(b'\0' + bytes(color) * w for _ in range(h))
     chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
     open(path, 'wb').write(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
-png(sys.argv[1] + '/signup.png', 640, 400, (64, 120, 220))
-png(sys.argv[1] + '/mobile.png', 400, 640, (240, 169, 64))
+png(sys.argv[1] + '/signup.png', 480, 120, (64, 120, 220))
+png(sys.argv[1] + '/mobile.png', 480, 100, (240, 169, 64))
 PY
 tasks_add='{"id":"demo-imgref","title":"Fix the signup layout","cwd":"'"$HOME"'/Source/taskdesk","model":"opus","status":"input","busy":false,"pending":null,"sessionId":null,"autoTurns":0,"costUsd":0,"createdAt":'$NOW',"updatedAt":'$((NOW - 9990))',"queue":[],"lastMode":"continue"}'
 python3 -c 'import json,sys; p=sys.argv[1]; t=json.load(open(p)); t.append(json.loads(sys.argv[2])); json.dump(t, open(p, "w"))' "$DATA/tasks.json" "$tasks_add"
