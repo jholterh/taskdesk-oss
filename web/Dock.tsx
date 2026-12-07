@@ -128,7 +128,10 @@ function DockAsk({ p, ask }: { p: DockProps; ask: AskEv }) {
   useEffect(() => {
     if (text && on) onWrite();
   }, [text, on, ask.id, onWrite]);
-  const recommendedTag = !approval && opts.length > 1 && !/recommend/i.test(opts[0].o.label + (opts[0].o.description ?? ""));
+  // A design card: the agent's recommended design (artifacts.ts), else the first option.
+  const recLabel = ask.artifact?.recommended !== undefined ? ask.artifact.options?.[ask.artifact.recommended]?.label : undefined;
+  const recK = recLabel ? opts.findIndex(({ o }) => o.label.trim().toLowerCase() === recLabel.trim().toLowerCase()) : ask.artifact?.options ? -1 : 0;
+  const recommendedTag = !approval && opts.length > 1 && recK >= 0 && !/recommend/i.test(opts[recK].o.label + (opts[recK].o.description ?? ""));
   const an = ask.commands.length + 1;
   return (
     <div className={`dock-card ask${approval ? " approval" : ""}`}>
@@ -257,7 +260,7 @@ function DockAsk({ p, ask }: { p: DockProps; ask: AskEv }) {
                     <span className="opt-label">{withNoteLabel(o.label, note)}</span>
                     {o.description && <span className="opt-desc">{o.description}</span>}
                   </span>
-                  {k === 0 && recommendedTag && <span className="dock-rec">Recommended</span>}
+                  {k === recK && recommendedTag && <span className="dock-rec">Recommended</span>}
                 </button>
                 {multi && <PickBox on={picks.picked.includes(k)} n={cmds + k + 1} keys={on} onToggle={() => picks.toggle(k)} />}
                 <ExplainBtn n={cmds + k + 1} keys={on} what="option" asked={explained.asked.includes(i)} onExplain={() => explained.explain(i)} />

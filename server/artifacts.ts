@@ -17,7 +17,7 @@ export const ASPECTS: Aspect[] = ['auto', '16:9', '4:3', '1:1', '2:1'];
 /** One design of a choice: its label (the tab and the card's option) and the notes shown next to it. */
 export type ArtifactOptionMeta = { label: string; summary?: string; pros?: string[]; cons?: string[]; effort?: string };
 /** What the chat and a card know of a published version. `pages`: the number of HTML pages (1, or one per option). */
-export type ArtifactRef = { task: string; name: string; version: number; title: string; subtitle?: string; aspect: Aspect; pages: number; options?: ArtifactOptionMeta[] };
+export type ArtifactRef = { task: string; name: string; version: number; title: string; subtitle?: string; aspect: Aspect; pages: number; options?: ArtifactOptionMeta[]; /** the agent's pick among the options (0-based) */ recommended?: number; /** why, or a combination ("5 as the page, 1 as the small display") */ recommendation?: string };
 
 export const MAX_PAGE = 8 * 1024 * 1024;
 const NAME = /^[a-z0-9][a-z0-9-]{0,47}$/;
@@ -96,7 +96,7 @@ export function metaAspect(html: string): Aspect | null {
 
 /** Saves a new version: copies the pages (already checked) and writes meta.json. Pure apart from the files. */
 export function saveVersion(
-  input: { task: string; name: string; title: string; subtitle?: string; aspect?: Aspect; files: string[]; options?: ArtifactOptionMeta[] },
+  input: { task: string; name: string; title: string; subtitle?: string; aspect?: Aspect; files: string[]; options?: ArtifactOptionMeta[]; recommended?: number; recommendation?: string },
   dataDir = DATA_DIR,
 ): ArtifactRef {
   const version = (latestVersion(input.task, input.name, dataDir) ?? 0) + 1;
@@ -117,6 +117,8 @@ export function saveVersion(
     aspect: aspect ?? 'auto',
     pages: input.files.length,
     ...(input.options?.length ? { options: input.options } : {}),
+    ...(input.options?.length && input.recommended !== undefined && input.recommended >= 0 && input.recommended < input.options.length ? { recommended: input.recommended } : {}),
+    ...(input.recommendation?.trim() ? { recommendation: input.recommendation.trim() } : {}),
   };
   fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify(ref, null, 2));
   return ref;

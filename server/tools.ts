@@ -385,7 +385,7 @@ function taskdeskToolDefs(taskId: string, outcome: () => ToolOutcome): ToolDef[]
     ),
     def(
       'publish_artifact',
-      `Show ${n} a design page in the chat, like an artifact in Conductor or claude.ai: one self-contained HTML page, or a design choice of 2–9 options (one page each) that ${n} clicks through as tabs, each with its notes, and picks with "Choose this". Use it for every mockup, design proposal, diagram, report or comparison ${n} should see or decide on. Write each page as one HTML file in your home or the task's folder (for example ~/.taskdesk/artifacts/<name>/1.html, not inside a repository): CSS and JavaScript inline, images as data: URLs, libraries only from https://esm.sh, fonts from Google Fonts; the page is sandboxed (no fetch, links, forms or frames). Taskdesk's colors are CSS variables you may use (--background, --foreground, --card, --muted, --muted-foreground, --border, --primary, --primary-foreground, --success, --warning, --destructive, --radius, --font-sans; they follow light and dark mode); <meta name="taskdesk-theme" content="none"> turns them off, e.g. for a mockup of another product. For a choice, make each option a realistic mockup of the real screen with real-looking data (a browser frame with the product's address, the real navigation), not a sketch, and fill summary, pros, cons and effort: Taskdesk shows them next to it. A page may call taskdesk.choose("<option label>") itself. Publishing again under the same name makes a new version. Then, to let ${n} decide, call ask_user with artifact: "<name>" (the designs become the options).`,
+      `Show ${n} a design page in the chat, like an artifact in Conductor or claude.ai: one self-contained HTML page, or a design choice of 2–9 options (one page each) that ${n} clicks through as tabs, each with its notes, and picks with "Choose this". Use it for every mockup, design proposal, diagram, report or comparison ${n} should see or decide on. Write each page as one HTML file in your home or the task's folder (for example ~/.taskdesk/artifacts/<name>/1.html, not inside a repository): CSS and JavaScript inline, images as data: URLs, libraries only from https://esm.sh, fonts from Google Fonts; the page is sandboxed (no fetch, links, forms or frames). Taskdesk's colors are CSS variables you may use (--background, --foreground, --card, --muted, --muted-foreground, --border, --primary, --primary-foreground, --success, --warning, --destructive, --radius, --font-sans; they follow light and dark mode); <meta name="taskdesk-theme" content="none"> turns them off, e.g. for a mockup of another product. For a choice, make each option a realistic mockup of the real screen with real-looking data (a browser frame with the product's address, the real navigation), not a sketch, and fill summary, pros, cons and effort: Taskdesk shows them next to it. Say which one you recommend (recommended, recommendation). A page may call taskdesk.choose("<option label>") itself. Publishing again under the same name makes a new version. Then, to let ${n} decide, call ask_user with artifact: "<name>" (the designs become the options).`,
       {
         title: z.string().describe('The heading, e.g. "Usage display: 5 designs".'),
         subtitle: z.string().optional().describe('One line under the heading: the sample data or what the designs share.'),
@@ -406,6 +406,8 @@ function taskdeskToolDefs(taskId: string, outcome: () => ToolOutcome): ToolDef[]
           .max(9)
           .optional()
           .describe('A design choice: 2–9 designs, recommended first.'),
+        recommended: z.number().int().min(1).max(9).optional().describe('The number (1-based) of the design you recommend: its tab gets a "Recommended" badge and the card tags its option.'),
+        recommendation: z.string().optional().describe('Your recommendation in 1-2 sentences, also when it combines designs (e.g. "5 as the page with all details, plus 1 as the small display that links to it"). Shown above the notes on every tab.'),
         aspect: z.enum(ASPECTS as [Aspect, ...Aspect[]]).optional().describe('The frame in the chat: "auto" (default: as tall as the page) or a fixed shape.'),
       },
       async (args) => {
@@ -428,6 +430,8 @@ function taskdeskToolDefs(taskId: string, outcome: () => ToolOutcome): ToolDef[]
           aspect: args.aspect,
           files: placed,
           options: args.options?.map(({ path: _p, ...o }) => o),
+          recommended: args.recommended ? args.recommended - 1 : undefined,
+          recommendation: args.recommendation,
         });
         addEvent(taskId, { kind: 'artifact', artifact: ref });
         const pick = ref.options ? ` To let ${n} pick one, call ask_user with artifact: "${name}" and end your turn (the designs become the card's options).` : '';

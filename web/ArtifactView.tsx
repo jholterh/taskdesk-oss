@@ -11,6 +11,8 @@ import { designPick, pageUrl } from "./artifacts.ts";
 
 /** The width a page lays out at in the chat before it is scaled down to fit. */
 const PAGE_W = 1200;
+/** Below this width full screen scales the page down too. */
+const NARROW = 700;
 
 type Props = {
   a: ArtifactRef;
@@ -92,20 +94,23 @@ function Design({ a, onChoose, chosen, tab, setTab, full, onFull, onClose }: Pro
   // Inline the page lays out at desktop width (PAGE_W) and is scaled down to the chat's width, so a mockup looks as
   // designed, only smaller; full screen shows it at its real size.
   const box = useRef<HTMLDivElement | null>(null);
-  const [width, setWidth] = useState(0);
+  const [size, setSize] = useState({ w: 0, h: 0 });
   useEffect(() => {
     const el = box.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    const read = () => setSize({ w: el.clientWidth, h: el.clientHeight });
+    const ro = new ResizeObserver(read);
     ro.observe(el);
-    setWidth(el.clientWidth);
+    read();
     return () => ro.disconnect();
   }, []);
-  const scale = !full && width > 0 && width < PAGE_W ? width / PAGE_W : 1;
+  const width = size.w;
+  // Full screen keeps the real size, unless the window is narrower than a phone-sized page.
+  const scale = width > 0 && width < (full ? NARROW : PAGE_W) ? width / PAGE_W : 1;
   const ratio = a.aspect === "auto" ? null : a.aspect.split(":").map(Number);
   const pageH = ratio ? (PAGE_W * ratio[1]) / ratio[0] : (heights[shown] ?? 600);
   const frameStyle = full ? undefined : { height: Math.round(Math.min(pageH, 2400) * scale) };
-  const innerStyle = full || scale === 1 ? undefined : { width: PAGE_W, height: Math.min(pageH, 2400), transform: `scale(${scale})`, transformOrigin: "0 0" };
+  const innerStyle = scale === 1 ? undefined : { width: PAGE_W, height: full ? size.h / scale : Math.min(pageH, 2400), transform: `scale(${scale})`, transformOrigin: "0 0" };
   const o = opts[shown];
   const done = picked ?? chosen ?? null;
   return (
@@ -121,6 +126,9 @@ function Design({ a, onChoose, chosen, tab, setTab, full, onFull, onClose }: Pro
           </div>
           {a.subtitle && <div className="design-sub">{a.subtitle}</div>}
         </div>
+        <a className="icon-btn" href={pageUrl(a, shown)} download={`${a.name}-v${a.version}${opts.length ? `-${shown + 1}` : ""}.html`} data-tip="Download this page" aria-label="Download this page">
+          <I.download />
+        </a>
         {full ? (
           <button type="button" className="icon-btn" onClick={onClose} data-tip="Close · Esc" aria-label="Close">
             <I.close />
@@ -145,6 +153,7 @@ function Design({ a, onChoose, chosen, tab, setTab, full, onFull, onClose }: Pro
             >
               <span className="design-n">{done === i ? <I.check /> : i + 1}</span>
               {x.label}
+              {a.recommended === i && <span className="design-rec">Recommended</span>}
             </button>
           ))}
         </div>
@@ -170,6 +179,12 @@ function Design({ a, onChoose, chosen, tab, setTab, full, onFull, onClose }: Pro
         </div>
         {o && (
           <aside className="design-notes">
+            {a.recommendation && (
+              <div className="design-recbox">
+                <h4>Recommendation</h4>
+                <p>{a.recommendation}</p>
+              </div>
+            )}
             {o.summary && <p className="design-summary">{o.summary}</p>}
             {!!o.pros?.length && (
               <div className="design-sec">

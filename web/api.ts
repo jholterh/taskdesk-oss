@@ -227,7 +227,7 @@ export type SessionRef = { uuid?: string; parentUuid?: string | null; sessionId?
 export type Act = 'split' | 'kept' | 'merge' | 'closed' | 'account' | 'provider' | 'place' | 'schedule' | 'unschedule' | 'remind' | 'unremind' | 'reminded' | 'archive' | 'unarchive' | 'reply' | 'stop' | 'resume' | 'rename' | 'access' | 'report';
 /** A published design page (server/artifacts.ts): one page, or 2–9 designs to choose from (`options`, one page each). */
 export type ArtifactOption = { label: string; summary?: string; pros?: string[]; cons?: string[]; effort?: string };
-export type ArtifactRef = { task: string; name: string; version: number; title: string; subtitle?: string; aspect: 'auto' | '16:9' | '4:3' | '1:1' | '2:1'; pages: number; options?: ArtifactOption[] };
+export type ArtifactRef = { task: string; name: string; version: number; title: string; subtitle?: string; aspect: 'auto' | '16:9' | '4:3' | '1:1' | '2:1'; pages: number; options?: ArtifactOption[]; recommended?: number; recommendation?: string };
 export type ChatEvent = { id: string; at: number; hidden?: 'rewound' | 'cancelled' } & (
   | ({ kind: 'user'; text: string; by: UserBy; mode: 'wait' | 'continue'; person?: string; fromTask?: string; fromOwner?: string; hop?: number; explain?: boolean; /** the turn it started only answered a question (server runner.ts): the done card stays open */ asks?: boolean; /** a voice message (server/voice.ts): text is the typed part plus the transcript once ready */ voice?: VoiceMeta } & SessionRef)
   | { kind: 'assistant'; text: string }

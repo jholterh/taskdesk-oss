@@ -35,6 +35,11 @@ test('saveVersion: versions count up, pages and options kept, runtime added when
   assert.equal(a.version, 1);
   assert.equal(a.aspect, '16:9');
   assert.equal(a.pages, 2);
+  assert.equal(a.recommended, undefined);
+  const r = saveVersion({ task: 't1', name: 'rec', title: 'R', files, options: [{ label: 'A' }, { label: 'B' }], recommended: 1, recommendation: ' B, plus A later ' }, data);
+  assert.equal(r.recommended, 1);
+  assert.equal(r.recommendation, 'B, plus A later');
+  assert.equal(saveVersion({ task: 't1', name: 'rec', title: 'R', files, options: [{ label: 'A' }, { label: 'B' }], recommended: 5 }, data).recommended, undefined);
   const b = saveVersion({ task: 't1', name: 'usage', title: 'Usage', files: files.slice(0, 1) }, data);
   assert.equal(b.version, 2);
   assert.equal(latestVersion('t1', 'usage', data), 2);

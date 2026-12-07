@@ -3323,3 +3323,13 @@ details[open] > summary:not(:has(svg))::before { transform: rotate(90deg); }
 .design:not(.full) .design-notes > .design-summary { grid-column: 1 / -1; }
 .design:not(.full) .design-notes > .design-sec { display: flex; flex-direction: column; gap: 4px; }
 .design:not(.full) .design-notes > .design-choose, .design:not(.full) .design-notes > .design-was { grid-column: 1 / -1; justify-self: start; margin-top: 8px; }
+.design-rec { font-size: var(--fs-2xs); font-weight: 600; color: var(--add); background: color-mix(in oklab, var(--add) 12%, transparent); padding: 1px 7px; border-radius: 99px; }
+.design-recbox { padding: 8px 10px; border-radius: var(--radius-sm); background: color-mix(in oklab, var(--add) 9%, transparent); color: var(--ink); }
+.design-recbox h4 { margin: 0 0 2px; color: var(--add); }
+.design-recbox p { margin: 0; }
+.design:not(.full) .design-notes > .design-recbox { grid-column: 1 / -1; }
+@media (max-width: 900px) {
+  .design-full .design-body.with-notes { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
+  .design-full .design-notes { max-height: 40vh; }
+}
+.design-full .design-choose { position: sticky; bottom: 0; }
