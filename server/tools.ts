@@ -44,6 +44,9 @@ import { cardFill, cardList, loginFill, loginChange, loginList, loginWaited, end
 import { getSms, onSmsChange } from './smscode.ts';
 import { smsCode, smsWaited } from './smsflow.ts';
 import { openPrs, prRefs } from './prcheck.ts';
+
+/** Open PRs report_done already turned back once, per task (in memory; a restart only asks once more). */
+const prRefused = new Map<string, Set<string>>();
 import { notDoneWhilePrOpen } from './prompts.ts';
 
 /** What a tool call changes of the running turn: the card it showed, or the done report. */
@@ -432,7 +435,15 @@ function taskdeskToolDefs(taskId: string, outcome: () => ToolOutcome): ToolDef[]
         if (prs.length) {
           const owner = getTask(taskId)?.owner;
           const open = await openPrs(isMultiplayer() && owner ? getPerson(owner) : undefined, prs);
-          if (open.length) return text(notDoneWhilePrOpen(n, open.map((p) => p.url)), true);
+          // Each open PR turns a report back once per task: a PR only named as context (someone else's, another task's)
+          // then goes through on the next call, so the agent never loops on report_done.
+          const seen = prRefused.get(taskId) ?? new Set<string>();
+          const fresh = open.filter((p) => !seen.has(p.url));
+          if (fresh.length) {
+            for (const p of fresh) seen.add(p.url);
+            prRefused.set(taskId, seen);
+            return text(notDoneWhilePrOpen(n, fresh.map((p) => p.url)), true);
+          }
         }
         const media = await cardMedia(taskId, args.media ?? []);
         if (typeof media === 'string') return text(`${media} Call report_done again.`, true);
