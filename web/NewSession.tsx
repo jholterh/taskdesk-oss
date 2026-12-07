@@ -11,6 +11,8 @@ import type { Recording } from './voice.ts';
 import { folderName, tildify } from './md.tsx';
 import { PlacePicker, placeName, usePlaces } from './Places.tsx';
 import { myId } from './team.ts';
+import { FolderRefPicker } from './FolderRef.tsx';
+import { atTrigger, insertFolder, nativePicker, pickedLabels } from './folderrefs.ts';
 import { isServerMode } from './mode.ts';
 
 /**
@@ -48,7 +50,7 @@ const write = (k: string, v: string | null) => {
   }
 };
 
-function FolderPicker({ folders, current, onPick, onClose }: { folders: Folder[]; current: string; onPick: (p: string) => void; onClose: () => void }) {
+export function FolderPicker({ folders, current, onPick, onClose }: { folders: Folder[]; current: string; onPick: (p: string) => void; onClose: () => void }) {
   const [q, setQ] = useState('');
   const [active, setActive] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
@@ -127,6 +129,33 @@ export function NewSession({ onCancel, onStart, error: startError }: { onCancel:
   const [prompt, setPrompt] = useState(() => read('new-draft') ?? '');
   // Every new task starts on "Automatic"; a folder picked here is for this task only.
   const [cwd, setCwd] = useState(AUTO_FOLDER);
+  // The folder picker (FolderRef.tsx): "@" or the folder button puts @path/ into the text.
+  const [folderPick, setFolderPick] = useState<{ from: number; to: number } | null>(null);
+  // The folder button: in the desktop app this computer's own Open dialog (files and folders), in a browser the
+  // built-in picker. A typed "@" always opens the built-in one (the task folder's subfolders).
+  const openFolderPick = async () => {
+    const ta = textRef.current;
+    const at = ta ? (document.activeElement === ta ? ta.selectionStart : ta.value.length) : prompt.length;
+    const native = nativePicker();
+    if (!native) return setFolderPick({ from: at, to: at });
+    const label = pickedLabels((await native().catch(() => null)) ?? [], isServerMode());
+    if (label) putRef(at, at, label);
+    else ta?.focus();
+  };
+  const putRef = (from: number, to: number, label: string) => {
+    const r = insertFolder(textRef.current?.value ?? prompt, from, to, label);
+    setPrompt(r.text);
+    requestAnimationFrame(() => {
+      const el = textRef.current;
+      el?.focus();
+      el?.setSelectionRange(r.caret, r.caret);
+    });
+  };
+  const pickFolder = (label: string) => {
+    const at = folderPick;
+    setFolderPick(null);
+    if (at) putRef(at.from, at.to, label);
+  };
   // The default for new tasks (⇧A, "New tasks use"; Automatic unless the person picked another). A model picked here is
   // for this task only: a pick of OpenRouter at a usage limit must not stay the default after the limit is over.
   const { models, providers, use: defaultModel, label: modelLabelOf } = useModels();
@@ -154,9 +183,7 @@ export function NewSession({ onCancel, onStart, error: startError }: { onCancel:
   }, []);
 
   useEffect(() => {
-    api.folders().then((f) => {
-      setFolders(f);
-    });
+    api.folders().then(setFolders).catch(() => {}); // A failed list only leaves the folder picker empty.
     api
       .setup()
       .then((s) => setCanIncognito(!!s.incognito))
@@ -314,6 +341,16 @@ export function NewSession({ onCancel, onStart, error: startError }: { onCancel:
         <div className={`composer big ${incognito ? 'incognito' : privateOn ? 'private' : ''}`}>
           {files.chips}
           {files.picker}
+          {folderPick && (
+            <FolderRefPicker
+              base={cwd === AUTO_FOLDER ? '' : cwd}
+              onPick={pickFolder}
+              onClose={() => {
+                setFolderPick(null);
+                requestAnimationFrame(() => textRef.current?.focus());
+              }}
+            />
+          )}
           <textarea
             ref={textRef}
             onPaste={files.onPaste}
@@ -321,7 +358,13 @@ export function NewSession({ onCancel, onStart, error: startError }: { onCancel:
             value={prompt}
             rows={Math.min(14, Math.max(3, prompt.split('\n').length + 1))}
             placeholder="Describe the task"
-            onChange={(e) => setPrompt(e.target.value)}
+            onChange={(e) => {
+              setPrompt(e.target.value);
+              // "@" at the start of a word opens the folder picker (folderrefs.ts), as in the reply box.
+              const ne = e.nativeEvent as InputEvent;
+              const at = ne.inputType === 'insertText' && ne.data === '@' ? atTrigger(e.target.value, e.target.selectionStart) : -1;
+              if (at >= 0) setFolderPick({ from: at, to: at + 1 });
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
@@ -335,6 +378,16 @@ export function NewSession({ onCancel, onStart, error: startError }: { onCancel:
             <span className="bar-left">
               <button type="button" className="icon-btn sm" onClick={files.pick} data-tip="Attach files (or drop or paste them)" aria-label="Attach files">
                 <I.clip />
+              </button>
+              <button
+                type="button"
+                className="icon-btn sm"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={openFolderPick}
+                data-tip="Reference files or folders · or type @ for the task folder"
+                aria-label="Reference files or folders"
+              >
+                <I.folder />
               </button>
               {!privateOn && <VoiceMic voice={voice} />}
               {canPrivate() && (

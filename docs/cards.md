@@ -1,6 +1,6 @@
 # Cards, questions and the inbox
 
-One system on the web (Mac app, browser) and the iPhone. Same rules, same words. This file is the spec both clients
+One system on the web (desktop app, browser) and the iPhone. Same rules, same words. This file is the spec both clients
 follow; when one changes a rule here, the other follows in the same PR or the next.
 
 Why (measured on one person's tasks over a week): 85 % of option clicks pick the first (recommended) option; 31 % of card answers
@@ -17,15 +17,14 @@ used 2, 1 and 2 times; only 21 % of to-dos get ticked while open to-dos blocked 
 | Archived tasks | **Archive** |
 | Recurring tasks | **Workflows** |
 | The agent's done card | **Done** (never "Finished") |
-| The agent's answers to the person's questions | **Questions** (panel on the web, sheet on the iPhone) |
+| The agent's answers to the person's questions | plain chat messages (no panel, no sheet) |
 | Open to-dos of done cards, across tasks | **Your to-dos** |
 | Split / merge / move / Mac cards | **Taskdesk suggests** |
 
 ## Web and desktop app: one stream
 
 On the web and in the desktop app a task is **one continuous stream**: everything shows in the chat, in the order it
-happened. There is no dock and no Questions column; only past question cards fold (below). Where §1 and §2 below say otherwise,
-they describe the iPhone only.
+happened. There is no pinned dock and no Questions column: the open card is the last thing in the stream. Only past question cards fold (below). Where §1 and §2 below describe a dock, they describe the iPhone only.
 
 - **Past cards** stay where they were in the chat. An older done card folds to the summary's first sentence and the
   picked step(s) with the note; a click shows it whole (`DoneCard` in `web/Chat.tsx`, `doneAnswers` in `web/dock.ts`). The
@@ -49,7 +48,7 @@ they describe the iPhone only.
   to it; no row of key hints (E, H, J/K, ? are in the header's tooltips and the ? help). Open, its placeholder is
   "Your answer…" while a question card is open.
 - **Web task header:** title, folder (and branch) as quiet text, then Next (J/K), Later (H), Archive (E), a ⋯ menu
-  (terminal T, Open in Claude Code, server browser ⇧B, tiling ⌥⌘L, Rename) and the details panel (⌘\). The details
+  (terminal T, Open in Claude Code, server browser ⇧B, Rename) and the details panel (⌘\). The details
   panel: the task's summary (only when it says more than the title), subagents, Outputs (filters only when two kinds
   have items), Details (folder, branch, connectors with the folder rule in the tip, model, place).
 - The cards themselves (options, option + note, Explain, multi, commands, reminders, the done card's steps and Archive)
@@ -84,27 +83,17 @@ A card that wants text (`input`, or nothing to click) still takes any message as
 
 ## 1. The dock
 
-The one place in a task that needs the person: pinned between the chat and the reply box. It shows, in this order:
+On the iPhone, the one place in a task that needs the person: pinned between the chat and the reply box (on the web the open card is the last thing in the chat instead, see above). It shows, in this order:
 
 1. the open question cards of the agent (`ask`, not answered, not closed, not `deciding`, no `proposal`);
 2. else an open proposal (`ask` with `proposal`) as a slim "Taskdesk suggests" bar;
 3. else the open done card: the newest `done` event that no person message (other than a question only, mode `wait`, or
    an Explain) came after, and whose next step was not chosen;
-4. else nothing (the dock is gone).
+4. else nothing (no card is open).
 
 - Only one question card is open (see "One open card"): no tabs. Old data with several open questions shows the
   newest, then the next after an answer.
-- **Two sizes on the web and Mac app: full or folded** (the iPhone: see below). Full (the default) shows the whole card: as tall as its
-  content, up to the chat's full height (a strip of the chat stays above it); a short card stays small, a longer one
-  scrolls inside. No "more"/"less" anywhere in a card: the question's context and the Done summary always show whole.
-  Folded: one line ("Needs you · <question>", "Done · <summary>"); a click or tap opens it full again. Nothing in
-  between. A new card comes in full.
-- Web and desktop app: a grab handle inside the card's top edge (a short bar, shows on hover): a click or a drag down folds
-  the card, F switches.
-- **iPhone: one scrolling pane, no sizes.** The open card is the chat's last item and scrolls with the messages (no
-  separate dock pane, nothing to fold or drag). The chat opens at the card (its top when it is taller than the screen).
-  While the card is scrolled out of sight, one line above the reply box ("Needs you · <question>", "Done · <summary>")
-  leads back: a tap scrolls to the card's top.
+- **iPhone: the dock sits between the chat and the reply box** (`ios/Taskdesk/Dock.swift`). It is as tall as its card, up to right below the navigation bar, and scrolls inside when the card is longer. The ↓ in the card's head folds the dock to one line ("Needs you · <question>", "Done · <summary>"); the ↑ on that line opens it again. A new card comes in open. The question's context and the Done summary always show whole.
 - Answered and closed cards leave the dock. In the chat they stay where they were, folded to the question and the
   pick with the note (or "Answered in your message below", or "No longer needed · reason"); a tap unfolds them.
 - **The reply box answers the open card** (send its `askId`), except a side question on a choice card: that keeps the card open (see "One open card").
@@ -170,7 +159,7 @@ keys besides 1–9 on the web. After a choice the client shows what happened ("S
 
 ## 2. Questions
 
-Questions and answers stay in the chat on every client (web, Mac app, iPhone); there is no Questions sheet or column.
+Questions and answers stay in the chat on every client (web, desktop app, iPhone); there is no Questions sheet or column.
 Since 01.12.2026 this is the only mode (it was the "Lean mode" setting before; the setting, the `answer` tool and its
 Answer cards are gone):
 
@@ -212,13 +201,12 @@ alert (iPhone) or a toast (web).
 
 `Task.openTodos` of the person's own tasks (also archived ones): one list.
 
-- Web: a sidebar section "Your to-dos (n)" under the views, foldable. Row: checkbox (tick = `todo` with `index: i`),
-  the text, the task's title (click opens the task).
+- Web: one "To-dos" row in the sidebar with the counts; it opens the To-dos page (`#/todos`, G T, docs/todos.md), where each row has a checkbox (tick = `todo` with `index: i`), the text and the task's title (click opens the task).
 - iPhone: a list chip "To-dos n" with the same rows.
 
 ## 6. Lists
 
-- Web sidebar: **Needs you · Working · Later · Archive · Workflows** (+ Your to-dos).
+- Web sidebar: **Needs you · Working · Later · Archive · Workflows** (+ the To-dos row).
 - iPhone: the standard tab bar **Tasks · To-dos · Browser · Settings** (a SwiftUI `TabView`, so the system places it:
   at the bottom of an iPhone, in the side strip at the right edge of the iPhone Duo, together with the navigation bar's
   buttons; Apple's Duo guidelines adapt only standard bars). New task is the compose button in the Tasks page's bar
@@ -231,15 +219,18 @@ alert (iPhone) or a toast (web).
 - Web at phone width (≤ 700 px, `phone` in App.tsx): the same layout, one page at a time: the list with a large title,
   segmented **Needs you · Working · Archive · Later · Flows**, grouped rows and the bottom bar; the chat with a back
   chevron, Later and Archive top right, and the reply box with the mic below.
-- Two columns (regular width: the open iPhone Duo, an iPad): a standard `NavigationSplitView`, the list in the first
-  column, the open task's chat in the second; while the Duo is partly folded the system keeps the columns clear of the
-  fold. The server browser opens in the second column and the chat moves to the first; Done brings the list and the
-  chat back. The closed Duo and an iPhone are one page: the chat is pushed over the list, the tab bar stays (it does
-  not shrink on scroll: on the closed Duo that left empty glass capsules under the reply box). Folding or unfolding
-  the Duo builds the task pages again shortly after the pose change (`poseGen`): otherwise the chat's bar buttons
-  (back, menu) stayed as empty glass circles under the reply box instead of moving to the side strip.
+- One standard `NavigationSplitView` for every width. Two columns (regular width: the open iPhone Duo, an iPad): the
+  list in the first column, the open task's chat in the second; while the Duo is partly folded the system keeps the
+  columns clear of the fold. The server browser opens in the second column and the chat moves to the first; Done
+  brings the list and the chat back. The closed Duo and an iPhone: the system collapses the same split view to one
+  page, the chat pushed over the list; the tab bar stays (it does not shrink on scroll). Never two different
+  navigation views swapped by width or pose: each swap threw away the bars that own the chat's buttons, and on the
+  Duo they were left behind as empty glass circles at the bottom (#464 brought the swap; #546 and #563 patched single
+  triggers and it came back). `scripts/duo-poses.sh` (Mac, Duo simulator) folds, unfolds and partly folds around an
+  open task and the ways it closes, and checks that nothing is left behind: run it after every change to the task
+  pages' navigation or bars.
 - iPad: the same two columns, and one page in a narrow window (Slide Over, a third of Split View, a small Stage
-  Manager window); a window that crosses the size-class line builds the pages again like the Duo (`poseGen`). The chat
+  Manager window); the same split view collapses and expands as the window crosses the size-class line. The chat
   and its reply box keep a readable width (`Readable.width`, 820 pt) in the middle of a wider column. A keyboard:
   ⌘1–⌘4 the tabs, ⌘N new task (new to-do in To-dos), ⌘R refresh, ⌃⌘S show or hide the list, ⌘↵ send, ⌃⌘A
   archive (holding ⌘ lists them). A pointer: the app's own buttons highlight under it, and a right click on a task row
@@ -261,10 +252,10 @@ go on." with **Sign in again**. The web opens ⇧A; the iPhone opens its account
 
 - Up next names what happened: "Sent", "Archived", "Back Fri 9:35" (a reminder), "New task started", or the
   proposal's outcome ("Split off into a new task"). Decisions on cards, Archive, reminders and a typed reply that
-  answers a waiting task show it, for 6 s, with "Next task" (→) while another task needs the person. Nothing jumps. Z undoes. With nothing left the web stays where it is.
+  answers a waiting task show it, for 8 s, with "Next task" (→) while another task needs the person. Nothing jumps. Z undoes. With nothing left the web stays where it is.
 - Number keys in the open card follow the order on the card: the commands, then the options that are not reminders; remind
   options and links have no number. On the done card the steps are numbered 1… in list order.
 - The reply box still opens on ↵ (it opens by itself for a card that wants text). Option + note works with the box
   open (click) or closed with its draft kept (esc, then 1–9).
-- Your to-dos sits under Later and Workflows in the sidebar; its fold is remembered on the device. A working task's Now
+- The To-dos row sits under Later and Workflows in the sidebar. A working task's Now
   line replaces the row's folder line while it works.

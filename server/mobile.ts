@@ -14,8 +14,10 @@ import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Duplex } from 'node:stream';
 import { DATA_DIR, getEvents, getTask, listTasks, shownTasks, type ChatEvent } from './store.ts';
+import { can } from './authz.ts';
 import { LOCAL_CTX, type Ctx } from './ctx.ts';
 import { getPerson, isMultiplayer, listPeople, personByLogin } from './people.ts';
+import { PREVIEW_PREFIX, servePreview } from './preview.ts';
 import { isServer } from './mode.ts';
 import { meshConfig } from './mesh.ts';
 import { requestUrl } from './routes/router.ts';
@@ -193,7 +195,7 @@ export function pairLink(ctx: Ctx, host: string | null = tailscaleIp()): PairRes
     if (!ctx.person || ctx.actor.kind !== 'person' || ctx.actor.person !== ctx.person || !getPerson(ctx.person)) return { ok: false, status: 403, error: 'Forbidden' };
     token = mobileTokenFor(ctx.person);
   } else {
-    if (ctx.person !== null) return { ok: false, status: 403, error: 'Forbidden' };
+    if (ctx.person !== null || ctx.via) return { ok: false, status: 403, error: 'Forbidden' };
     token = mobileToken();
   }
   if (!host || !TAILSCALE_V4.test(host)) return { ok: false, status: 503, error: 'Tailscale is not running on this machine, so the phone cannot reach it.' };
@@ -222,7 +224,7 @@ function slimEvents(list: ChatEvent[]) {
   return list.filter((e) => !(e as { hidden?: boolean }).hidden).map((e) => (e.kind === 'tool' ? { id: e.id, at: e.at, kind: e.kind, name: e.name, summary: e.summary, isError: e.isError } : e));
 }
 
-const TASK_ACTIONS = new Set(['reply', 'send-now', 'cancel-queued', 'explain', 'next', 'todo', 'archive', 'unarchive', 'stop', 'resume', 'start-now', 'remind', 'unremind', 'place', 'card-command',
+const TASK_ACTIONS = new Set(['reply', 'send-now', 'cancel-queued', 'explain', 'next', 'todo', 'archive', 'unarchive', 'stop', 'resume', 'start-now', 'compact', 'remind', 'unremind', 'place', 'card-command',
   // A Bot from the phone (docs/bots.md): its settings and End Bot, a rename, and its routines (pause, resume, run now).
   'bot', 'rename', 'pause-job', 'resume-job', 'run-job',
   // The model of a task (the Android app's model picker; the route checks the provider, as on the web).
@@ -269,6 +271,9 @@ export function allowed(method: string, parts: string[]): boolean {
   if (parts[1] === 'tasks' && parts.length === 4 && method === 'POST') return TASK_ACTIONS.has(parts[3]);
   // The to-do list: the person's own to-dos and groups (todos.ts), all of it, as on the web.
   if (parts[1] === 'todos') return parts.length <= 4 && (method === 'GET' ? parts.length === 2 : ['POST', 'DELETE'].includes(method));
+  // Issues (routes/issues.ts): the list, one issue, a new one and changes to one; groups, labels, delete and the
+  // Linear import stay on the web.
+  if (parts[1] === 'issues') return parts.length === 2 ? method === 'GET' || method === 'POST' : parts.length === 3 && !['groups', 'labels', 'restore', 'import'].includes(parts[2]) && (method === 'GET' || method === 'POST');
   // The server browser: its status (is there one, which profiles) and a live view ticket. The route itself allows only
   // the person's own profile (ownedProfile), like on the web.
   if (parts[1] === 'browser') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && parts[2] === 'ticket' && method === 'POST');
@@ -475,12 +480,30 @@ export async function vaultRoute(ctx: Ctx, req: http.IncomingMessage, res: http.
   }
 }
 
+/** Whether this phone may open this /preview/ address: single-user always (the tailnet and the token), multiplayer a
+ *  person of this server, like the web (everyone there sees every task; whois names them; no whois: the token alone). */
+async function previewAllowed(req: http.IncomingMessage, url: URL, whois: Whois): Promise<boolean> {
+  if (!isMultiplayer()) return true;
+  const ip = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+  if (ip === '127.0.0.1' || ip === '::1') return true;
+  const login = await whois(ip);
+  if (login === undefined) return true;
+  return !!login && !!personByLogin(login);
+}
+
 /** The listener's request handler (exported for tests). */
 export function mobileHandler(api: ApiHandler, media: Handler, whois: Whois = tailscaleWhois): http.RequestListener {
   return (req, res) => {
     if (!fromTailnet(req)) return void req.socket.destroy();
     const url = requestUrl(req);
     if (!url) return void res.writeHead(400).end();
+    // A task's files in the phone's web view (preview.ts): a web view cannot send the bearer token with a page's
+    // pictures and scripts, so the preview's own token is the key here, as on the web. On a shared server the phone's
+    // Tailscale login must be a person of this server, when whois knows it.
+    if (url.pathname.startsWith(PREVIEW_PREFIX)) {
+      void previewAllowed(req, url, whois).then((ok) => (ok ? servePreview(req, res, url) : json(res, 404, { error: 'Not found' })));
+      return;
+    }
     mobileCtxFor(req, whois)
       .then((ctx) => {
         if (!ctx) return json(res, 401, { error: 'Unauthorized' });
@@ -493,7 +516,8 @@ export function mobileHandler(api: ApiHandler, media: Handler, whois: Whois = ta
         if (url.pathname === '/api/tasks' && method === 'GET') return json(res, 200, shownTasks().map((t) => { const preview = previewOf(t); return preview ? { ...t, preview } : t; }));
         if (parts[0] === 'api' && parts[1] === 'tasks' && parts[3] === 'events' && parts.length === 4 && method === 'GET') {
           const task = getTask(parts[2]);
-          if (!task) return json(res, 404, { error: 'No such task' });
+          // Same rule as the web's events route: the WhatsApp chat is its owner's alone (authz.ts `can`).
+          if (!task || !can(ctx, task, 'read')) return json(res, 404, { error: 'No such task' });
           return json(res, 200, slimEvents(getEvents(task.id)));
         }
         if (parts[0] === 'api' && parts[1] === 'push' && parts.length <= 3 && method === 'POST') return pushRoute(ctx, req, res, parts[2]);

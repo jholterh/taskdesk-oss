@@ -2,17 +2,18 @@ import { keyText, modKey } from './keys.ts';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Logo } from './Logo.tsx';
 import { I } from './icons.tsx';
-import { api, signsIn, type Account, type Model, type ProviderKind, type ProviderStatus, type Task, type Use, type UsageWindow } from './api.ts';
+import { InfoTip } from './ui.tsx';
+import { api, signsIn, type Account, type Model, type ProviderKind, type ProviderStatus, type ServerAccount, type Task, type Use, type UsageWindow } from './api.ts';
+import { record, recordCant } from './undo.ts';
 import { AUTO_PICK, ModelPicker, modelName, refreshModels, setCachedUse, useModels } from './Models.tsx';
 import { here, isServerMode, linkTarget } from './mode.ts';
-import { isMultiplayer } from './team.ts';
+import { amAdmin, isMultiplayer } from './team.ts';
 import type { ReactNode } from 'react';
 import { at, DAY, nextWeekday, suggestWhen, whenText } from './when.ts';
 import { CloseButton, Surface } from './surface.tsx';
 import { has, helpRowShown, serverCaps, type Caps } from './caps.ts';
 import { VENDORS, byVendor, providerLimit, providerWins, vendorOf } from './vendors.ts';
 
-// "Taskdesk left, Chrome right" (⌥⌘L) exists only in the desktop app (Mac, Windows, Linux).
 const inElectron = navigator.userAgent.includes('Electron');
 
 /** A key column text ("⇧1 – ⇧9, then ⇧↵") with its keys as keycaps; words between them stay text. */
@@ -38,8 +39,9 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
     ['#Tasks', ''],
     ['C   or   ⌘N', 'New task'],
     ['/', 'Search'],
-    ['G T', 'Issues: board and list'],
-    ['⇧T', 'New issue'],
+    ['G T', 'To-dos: board and list'],
+    ['⇧T', 'New to-do'], ['⇧J', 'To-dos beside the task (again: hide)'],
+    ['G M', 'Inbox: mail and chats'],
     ['⌘K', 'All commands'],
     ['G I   or   ⌘1', 'Needs you'],
     ['G W   or   ⌘2', 'Working'],
@@ -47,8 +49,16 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
     ['G R   or   ⌘4', 'Later'],
     ['G F   or   ⌘5', 'Workflows'],
     ['J / K   or   ↓ / ↑', 'Next / previous task'],
-    ['#Issues page', ''],
-    ['C', 'New issue: ↵ backlog, ⇧↵ I do it, ⌘↵ an agent starts'],
+    ['#Inbox', ''],
+    ['J / K', 'Next / previous conversation'],
+    ['↵', 'Open the conversation'],
+    ['⌘↵', 'Send the draft'],
+    ['R', 'Edit the draft (⌘↵ sends)'],
+    ['A', 'Ask the Inbox agent about it'],
+    ['E', 'Done'],
+    ['H', 'Snooze'],
+    ['#To-dos page', ''],
+    ['C', 'New to-do: ↵ inbox, ⇧↵ I do it, ⌘↵ an agent does it'],
     ['J / K, ↵', 'Move, open the details'],
     ['S / P', 'Next status / priority'],
     ['A / M / X', 'Start with an agent / I do it / done'],
@@ -61,6 +71,7 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
     ['⌘O', 'Folder'],
     ['⇧⌘M', 'Model'],
     ['⇧⌘P', 'Place'],
+    ['R   or   ↵  (focus outside the text)', 'Back into the text field'],
     ...(inElectron && server ? [['⇧⌘I', 'Private: only on this computer'] as [string, string]] : []),
     ...(has('incognito', caps) ? [['⇧⌘U', 'Incognito: the agent knows nothing of you'] as [string, string]] : []),
     ['#Reply', ''],
@@ -69,6 +80,7 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
     ['Q', 'Ask a question: the agent only answers, the task stays'],
     ['A', 'Reply to the agent\'s last message (quote it, like WhatsApp)'],
     ['⌥↑ / ⌥↓  (in reply)', 'Quote an older / newer message; esc drops the quote'],
+    ['@  (in reply)', 'Reference a folder of the task: pick it, ↵ puts @path/ into the text; the folder button opens the desktop app\'s file dialog'],
     ['⌃⌥R', 'Voice message: ↵ sends, esc deletes'],
     ['#Cards', ''],
     ['1 – 9', 'Pick an option, next step or command'],
@@ -93,6 +105,7 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
     ...(isServerMode() ? [['Click a link', 'Server browser; ⌘-click opens it on this device'] as [string, string]] : []),
     ...(isServerMode() ? [['Click a link chip', 'Choose where it opens; ⌥-click asks again'] as [string, string]] : []),
     ['V', 'Artifact preview'],
+    ['P', 'Pick an element in the preview (desktop app)'],
     ['⌘[ / ⌘]   or   ⌘← / ⌘→', 'Preview: back / forward'],
     ['⌘↑', 'Preview: back to the page the agent opened'],
     ['Click an image', 'Full size: ← / → move, + / − / 0 zoom'],
@@ -109,23 +122,35 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
           ['⇧M   or   ⇧L', 'Connectors'],
         ] as [string, string][])
       : ([
-          ['⇧A', 'Accounts and models'],
+          ['⇧A', 'AI models and providers'],
           ['⇧M', 'Connectors per folder'],
         ] as [string, string][])),
     ['⇧P', `Places: ${here()} or another machine`],
     ['⇧Y', 'Usage: where the Claude limits go'],
+    ['⇧J', 'Memory: what agents remember about you'],
     ['⇧D', 'Your computer'],
     ['⇧D, C', "I'm closing my computer: its tasks push their work and go on on this server"],
+    ['⇧D, A', 'Run on my computer without asking (or ask again)'],
+    ['⇧D, U', 'Use my computer for tasks: Off, When the server is busy, Prefer my computer'],
+    ['⇧D, W', 'Show or hide what ran on my computer'],
     ['⇧I', 'Pair phone'],
     ...(whatsapp ? ([['⇧H', 'WhatsApp: talk to your agent from WhatsApp']] as [string, string][]) : []),
     ['⇧B', server ? 'Server browser' : 'Taskdesk Chrome'],
-    ...(server ? ([['⇧E', 'Server browser: docked / full screen']] as [string, string][]) : []),
+    ...(server ? ([['⇧V', 'Server browser: docked / full screen']] as [string, string][]) : []),
     ['⇧Q', 'Report a bug or share an idea with the Taskdesk team'],
     ['⇧S', 'Setup session'],
     ['⇧U', 'Update Taskdesk'],
     ['⇧W', 'Keep awake'],
-    ['⌥⌘L', 'Taskdesk left, Chrome right'],
     ['⌥⌘P', 'Private sessions'],
+    ['#Settings pages', ''],
+    ['D  (Usage)', 'Last 7 / 14 / 30 days'],
+    ['M  (Usage)', 'One calendar month'],
+    ['← / →  (Usage, month)', 'Month before / after'],
+    ['T  (Usage, month)', 'Back to this month'],
+    ['N  (Passwords)', 'New vault'],
+    ['I  (Passwords)', 'Import passwords from another password manager'],
+    ['C  (Taskdesk network)', 'A join code for the desktop app on another computer'],
+    ['P  (Taskdesk network)', 'A join code for the iPhone app'],
     ['esc', 'Leave a field, close dialogs'],
   ] as [string, string][]).filter(([k]) => helpRowShown(k, caps));
   const [q, setQ] = useState('');
@@ -141,7 +166,7 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
     <div className="scrim" onMouseDown={onClose}>
       <div className="dialog help" onMouseDown={(e) => e.stopPropagation()}>
         <div className="help-head">
-          <h2>Keyboard</h2>
+          <h2>Keyboard shortcuts</h2>
           <input className="help-filter" autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter" aria-label="Filter the keys" spellCheck={false} />
           <CloseButton onClose={onClose} />
         </div>
@@ -232,7 +257,7 @@ export function UsageBars({ usage }: { usage: NonNullable<Account['usage']> }) {
 
 const minutesAgo = (at: number) => {
   const m = Math.round((Date.now() - at) / 60_000);
-  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`;
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 48 * 60 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} days ago`;
 };
 
 export const KIND_INFO: { kind: ProviderKind; label: string; hint: string; baseUrl?: string; key?: string; keyOptional?: boolean }[] = [
@@ -256,8 +281,11 @@ export function AccountSwitch({
   onStartTerminal,
   server = false,
   providersOnly = false,
+  privateSide = false,
 }: {
   server?: boolean;
+  /** The private window: the Taskdesk server's Claude accounts come first (shown, not picked); this computer's own after them. */
+  privateSide?: boolean;
   /** Shared server: the Claude accounts have their own page (Team.tsx); this one shows only the other providers. */
   providersOnly?: boolean;
   waiting: number;
@@ -270,6 +298,7 @@ export function AccountSwitch({
   onStartTerminal?: (label: string, call: () => Promise<{ terminalId: string }>) => void;
 }) {
   const [accounts, setAccounts] = useState<Account[] | null>(null);
+  const [fromServer, setFromServer] = useState<{ on: boolean; reachable: boolean; accounts: ServerAccount[] } | null>(null);
   const [providers, setProviders] = useState<ProviderStatus[]>([]);
   const [use, setUse] = useState<Use>(null);
   const [models, setModels] = useState<Model[]>([]);
@@ -311,6 +340,7 @@ export function AccountSwitch({
     setError(null);
     setLoading(true);
     loadProviders();
+    if (privateSide) api.serverAccounts().then(setFromServer).catch(() => setFromServer(null));
     api
       .accounts()
       .finally(() => setLoading(false))
@@ -337,6 +367,14 @@ export function AccountSwitch({
     if (a.expired && !server) return signIn(a.email, false);
     if (!acctUsable(a)) return;
     if (a.active) setCachedUse(AUTO_PICK);
+    // Z switches back: to the account that was active, or to the provider that was the default.
+    const was = accounts?.find((x) => x.active && x.email !== a.email);
+    const wasUse = use;
+    if (a.active ? wasUse : was)
+      record(a.active ? 'New tasks back on Claude' : `Switched to ${a.email}`, () =>
+        a.active && wasUse ? api.use(wasUse.provider, wasUse.model) : was ? api.switchAccount(was.email, chrome && !server) : undefined,
+      );
+    else recordCant(a.active ? 'New tasks back on Claude' : `Switched to ${a.email}`, 'The account before it is not known here; switch with ⇧A.');
     const req = a.active ? api.use('auto', 'auto').then((r) => ({ message: `New tasks run on Claude again, Automatic (${a.email}).`, resumed: r.resumed })) : api.switchAccount(a.email, chrome && !server);
     onSwitched(a.active ? 'Switching new tasks back to Claude…' : `Switching to ${a.email}…`);
     onClose();
@@ -441,7 +479,7 @@ export function AccountSwitch({
       else if (e.key === 'y' && prov?.key) terminal(prov, 'key');
       else if (e.key === 's' && prov?.loginCommand) terminal(prov, 'login');
       else if (e.key === 's' && acct) signIn(acct.email, false);
-      else if (e.key === 'Backspace' && prov) {
+      else if (e.key === 'Backspace' && prov && amAdmin()) {
         if (removing !== prov.id) setRemoving(prov.id);
         else {
           // Instant: the row goes at once; a failure brings it back with the error.
@@ -483,7 +521,7 @@ export function AccountSwitch({
   return (
       <Surface onClose={() => !busy && onClose()} className="acct-dialog">
         <h2 className="acct-title">
-          {providersOnly ? 'Other providers' : 'Accounts and providers'}
+          {providersOnly ? 'Other providers' : 'AI models and providers'}
           <button type="button" className={`acct-refresh ${loading ? 'busy' : ''}`} onClick={() => !loading && !busy && load()} data-tip="Check the usage again · R" aria-label="Refresh">
             {loading ? <span className="spin sm" /> : <span className="acct-refresh-icon"><I.refresh /></span>}
             <span>{loading ? 'Checking usage…' : 'Refresh'}</span>
@@ -516,7 +554,31 @@ export function AccountSwitch({
               ))}
             </>
           )}
-          {shownAccounts.length > 0 && <div className="acct-section">Claude</div>}
+          {privateSide && fromServer?.on && !providersOnly && (
+            <>
+              <div className="acct-section">From your Taskdesk server</div>
+              {!fromServer.reachable ? (
+                <p className="acct-note acct-server-note">The server is not reachable right now. Private sessions use this computer's accounts below until it is back.</p>
+              ) : !fromServer.accounts.length ? (
+                <p className="acct-note acct-server-note">The server has no Claude account for you. Private sessions use this computer's accounts below.</p>
+              ) : (
+                fromServer.accounts.map((a) => (
+                  <div key={a.id} className="acct-row server-acct" aria-disabled>
+                    <span className="kbd-space" />
+                    <span className="acct-head">
+                      <Logo kind="claude" />
+                      <span className="acct-email">{a.name}</span>
+                      {a.state === 'problem' && <span className="badge bad" data-tip={a.problem ?? undefined}>Not usable</span>}
+                      {a.state === 'limited' && <span className="badge bad">Limited{a.until ? ` · ${resetText(a.until)}` : ''}</span>}
+                      <span className="acct-sub">{a.plan}</span>
+                    </span>
+                    {a.usage ? <UsageBars usage={a.usage} /> : <span className="acct-note">Usage shows after its first session</span>}
+                  </div>
+                ))
+              )}
+            </>
+          )}
+          {shownAccounts.length > 0 && <div className="acct-section">{privateSide && fromServer?.on ? 'On this computer' : 'Claude'}</div>}
           {shownAccounts.map((a) => {
             const i = num() - 1;
             return (
@@ -532,7 +594,7 @@ export function AccountSwitch({
                 <span className="acct-head">
                   <Logo kind="claude" />
                   <span className="acct-email">{a.email}</span>
-                  {a.active && <span className={`badge ${use ? '' : 'now'}`}>{use ? 'Signed in · pick to use Claude again' : 'In use'}</span>}
+                  {a.active && <span className={`badge ${use ? '' : 'now'}`}>{use ? 'Signed in' : 'In use'}</span>}
                   {a.expired && <span className="badge bad">{server ? 'Token rejected' : 'Login expired'}</span>}
                   {!a.expired && a.limitedUntil && <span className="badge bad">Limited · {resetText(a.limitedUntil)}</span>}
                   {busy === a.email && <span className="badge">Switching…</span>}
@@ -605,9 +667,12 @@ export function AccountSwitch({
             })()}
           {!providersOnly && accounts && accounts.length === 1 && others.length === 0 && (
             <p className="acct-note">
+              Several Claude accounts
+              <InfoTip>
               {server
                 ? 'To use several Claude accounts on this server, add one token per account as TASKDESK_ACCOUNT_<LABEL>_TOKEN in /etc/taskdesk/env (claude setup-token) and restart the service. At a usage limit new tasks then move to the next account.'
                 : 'To switch between several Claude accounts, add each one here (N); they then show here with their usage.'}
+              </InfoTip>
             </p>
           )}
           {accounts && !providersOnly && !others.length && <div className="acct-section">Other providers</div>}
@@ -872,6 +937,8 @@ export function TaskModel({ task, onClose, onDone }: { task: Task; onClose: () =
             onPick={(m) => {
               // Instant: closes and says so at once; a failure is flashed.
               onDone(`Model: ${modelName(models, providers, m)}.`);
+              const was = task.route && !task.provider ? { provider: 'auto', model: 'auto' } : { provider: task.provider ?? 'claude', model: task.model };
+              record(`Model ${modelName(models, providers, m)} for “${task.title.slice(0, 40)}”`, () => api.setModel(task.id, was.provider, was.model));
               api.setModel(task.id, m.provider, m.model).catch((e) => onDone(`Could not change the model: ${(e as Error).message}`));
             }}
           />

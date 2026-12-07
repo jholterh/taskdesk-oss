@@ -1,6 +1,5 @@
-// Taskdesk desktop app (macOS, Windows, Linux): a window on the left half of the screen that shows the Taskdesk service.
-// Links open in Google Chrome; ⌥⌘L (Ctrl+Alt+L) puts Chrome on the right half (also at start, unless turned off in the
-// Window menu: then Taskdesk opens on the whole screen). On Windows and Linux there is no local service and no
+// Taskdesk desktop app (macOS, Windows, Linux): a window that shows the Taskdesk service.
+// Links open in Google Chrome. On Windows and Linux there is no local service and no
 // AppleScript: the app shows a Taskdesk server (its address on the start page or `--server=…`), and Chrome opens as a
 // new window on the right half (platform.cjs).
 const { app, autoUpdater, BrowserWindow, Menu, Notification, clipboard, dialog, ipcMain, net, powerMonitor, screen, session, shell, systemPreferences } = require('electron');
@@ -19,8 +18,10 @@ const perms = require('./permissions.cjs');
 const platform = require('./platform.cjs');
 const updater = require('./updater.cjs');
 const computerAgent = require('./computeragent.cjs');
+const cuaDriver = require('./cuadriver.cjs');
 const serverVersion = require('./serverversion.cjs');
 const linux = require('./linux.cjs');
+const mesh = require('./mesh.cjs');
 
 const MAC = process.platform === 'darwin';
 const WIN = process.platform === 'win32';
@@ -61,10 +62,15 @@ if (SERVER_ARG) {
   }
 }
 const URL = server.resolve({ file: SERVER_FILE });
+// The Taskdesk network (mesh.cjs, docs/mesh.md): a server joined with a join code, reached through the app's own helper
+// instead of Tailscale. URL is then the helper's proxy on this computer. TASKDESK_URL (development) wins.
+const MESH = process.env.TASKDESK_URL ? null : server.readMesh(SERVER_FILE);
+// The live proxy for the Mac's own service (its computer channel goes through it, server/macagent.ts).
+const MESH_LIVE = path.join(app.getPath('userData'), 'mesh-live.json');
 // Private sessions: the Mac's own Taskdesk in a window of its own, while the main window shows a server (null: no server).
 // Only on the Mac: elsewhere there is no local service to be the private side.
-const PRIVATE_URL = MAC ? server.privateUrl(URL) : null;
-// App preferences of this Mac (Window menu). Chrome on the right at start is on unless the person turns it off.
+const PRIVATE_URL = MAC ? server.privateUrl(URL, !!MESH) : null;
+// App preferences of this Mac.
 const PREFS_FILE = path.join(app.getPath('userData'), 'prefs.json');
 function readPrefs() {
   try {
@@ -94,67 +100,14 @@ function halves() {
   };
 }
 
-// Where the window opens: the left half next to Chrome, or the whole screen when Chrome on the right is turned off.
+// Where the window opens: the whole screen.
 function startBounds() {
-  return readPrefs().chromeAtStart !== false ? halves().left : halves().full;
+  return halves().full;
 }
 
 function osa(script) {
   if (!MAC) return Promise.resolve(null);
   return new Promise((resolve) => execFile('osascript', ['-e', script], (err, out) => resolve(err ? null : out.trim())));
-}
-
-// The person's own Chrome: the main Chrome process with Chrome's default profile folder. The Taskdesk Chrome
-// (browser_mac) is a second Chrome process with its own --user-data-dir; AppleScript's "Google Chrome" and
-// `open -a` may reach that one when both run, so we pick the process by its pid.
-const CHROME_MAIN = /\/Google Chrome\.app\/Contents\/MacOS\/Google Chrome(\s|$)/;
-function chromePids() {
-  return new Promise((resolve) =>
-    execFile('ps', ['-axo', 'pid=,command='], { maxBuffer: 8 << 20 }, (err, out) => {
-      if (err) return resolve({ own: null, all: 0 });
-      const main = out
-        .split('\n')
-        .map((l) => l.trim().match(/^(\d+)\s+(.*)$/))
-        .filter((m) => m && CHROME_MAIN.test(m[2]) && !/\s--type=/.test(m[2]));
-      const own = main.find((m) => !/\s--user-data-dir=/.test(m[2]));
-      resolve({ own: own ? Number(own[1]) : null, all: main.length });
-    }),
-  );
-}
-
-// A new window (or the start) of the own Chrome: a second launch with the default profile hands it to the running one.
-function launchOwnChrome(args = []) {
-  return new Promise((resolve) => execFile('open', ['-na', 'Google Chrome', ...(args.length ? ['--args', ...args] : [])], () => resolve()));
-}
-
-// Windows: the open Chrome window goes to the right half (PowerShell + user32, platform.moveChromeScript); without one,
-// Chrome opens a new window there and it is placed once it shows. Linux: a new Chrome window on the right half (Chrome
-// takes the position for a new window). When Chrome is not installed, nothing happens.
-function powershell(script, timeout = 15_000) {
-  return new Promise((resolve) =>
-    execFile('powershell.exe', platform.powershellArgs(script), { windowsHide: true, timeout }, (err, out) => {
-      if (err) console.log('[powershell]', err.message.split('\n')[0]);
-      resolve(err ? null : String(out).trim());
-    }),
-  );
-}
-
-async function placeChromeElsewhere() {
-  const right = halves().right;
-  if (WIN) {
-    const rect = screen.dipToScreenRect(null, right);
-    if ((await powershell(platform.moveChromeScript(rect))) === 'moved') return;
-    const chrome = platform.findChrome();
-    if (!chrome || !spawnDetached(chrome, platform.chromeWindowArgs(right))) return;
-    for (let i = 0; i < 10; i++) {
-      await new Promise((r) => setTimeout(r, 700));
-      if ((await powershell(platform.moveChromeScript(rect))) === 'moved') return;
-    }
-    return;
-  }
-  const chrome = platform.findChrome();
-  if (!chrome) return;
-  spawnDetached(chrome, platform.chromeWindowArgs(right));
 }
 
 function spawnDetached(cmd, args) {
@@ -167,58 +120,6 @@ function spawnDetached(cmd, args) {
     console.log('[spawn]', cmd, err.message);
     return false;
   }
-}
-
-async function placeChrome() {
-  if (!MAC) return placeChromeElsewhere();
-  const r = halves().right;
-  let { own, all } = await chromePids();
-  if (!own) {
-    await launchOwnChrome();
-    for (let i = 0; i < 25 && !own; i++) {
-      await new Promise((res) => setTimeout(res, 200));
-      ({ own, all } = await chromePids());
-    }
-  }
-  if (!own) return;
-  const count = await osa(`tell application "System Events" to count of windows of (first process whose unix id is ${own})`);
-  if (count === '0') {
-    await launchOwnChrome();
-    await new Promise((res) => setTimeout(res, 600));
-  }
-  const moved = await osa(`
-    tell application "System Events"
-      set p to first process whose unix id is ${own}
-      set frontmost of p to true
-      tell window 1 of p
-        set position to {${r.x}, ${r.y}}
-        set size to {${r.width}, ${r.height}}
-      end tell
-    end tell
-    return "ok"`);
-  if (moved === 'ok') return;
-  // No Accessibility for Taskdesk yet: ask macOS once (its own prompt); Chrome's AppleScript is safe only when it is
-  // the one Chrome running.
-  if (process.platform === 'darwin') systemPreferences.isTrustedAccessibilityClient(true);
-  if (all > 1) return;
-  await osa(`
-    tell application "Google Chrome"
-      if (count of windows) = 0 then make new window
-      set bounds of front window to {${r.x}, ${r.y}, ${r.x + r.width}, ${r.y + r.height}}
-      activate
-    end tell`);
-}
-
-async function tile() {
-  if (win) win.setBounds(halves().left);
-  await placeChrome();
-  app.focus({ steal: true });
-  // Windows gives the focus back only to a window that is on top for a moment (Chrome was just brought forward).
-  if (WIN && win) {
-    win.setAlwaysOnTop(true);
-    win.focus();
-    win.setAlwaysOnTop(false);
-  } else win?.focus();
 }
 
 function openInChrome(url) {
@@ -431,17 +332,32 @@ ipcMain.handle('permissions:ask', async (e, kind) => {
   return true;
 });
 
-// Behavior setting "Chrome on the right at start" (was in the Window menu).
-ipcMain.handle('chrome-at-start:get', () => readPrefs().chromeAtStart !== false);
-ipcMain.handle('chrome-at-start:set', (e, on) => {
+// Settings › General › Server › Change server…: the same as File › Change Server… (only from the Taskdesk window).
+ipcMain.handle('server:change', (e) => {
   if (!fromTaskdesk(e)) throw new Error('not allowed');
-  setPref('chromeAtStart', !!on);
-  // Turned off: Taskdesk takes the whole screen now; turned on: back to Taskdesk left, Chrome right.
-  if (on) void tile();
-  else win?.setBounds(halves().full);
-  return !!on;
+  changeServer();
+  return true;
 });
-
+// The folder button of the reply box and the new-task box (web/folderrefs.ts): this computer's own Open dialog for files
+// and folders, from the Taskdesk window or the private one. Answers the picked paths, each with whether it is a folder.
+// macOS shows files and folders in one dialog; Windows and Linux cannot (Electron then shows a folder dialog there).
+ipcMain.handle('pick:paths', async (e) => {
+  const w = BrowserWindow.fromWebContents(e.sender);
+  if (!w || w.isDestroyed() || (w !== win && w !== privateWin) || !e.senderFrame || e.senderFrame.parent) return null;
+  const r = await dialog.showOpenDialog(w, {
+    title: 'Reference files or folders',
+    buttonLabel: 'Reference',
+    properties: ['openFile', 'openDirectory', 'multiSelections'],
+  });
+  if (r.canceled) return [];
+  return r.filePaths.map((p) => {
+    let dir = false;
+    try {
+      dir = fs.statSync(p).isDirectory();
+    } catch {}
+    return { path: p, dir };
+  });
+});
 ipcMain.handle('update:now', () => new Promise((resolve) => updateNow(resolve)));
 // The window asks for the update's progress after a reload (the service restarts during an update on a Mac).
 ipcMain.handle('update:progress', (e) => (fromTaskdesk(e) ? updProgress : null));
@@ -506,7 +422,7 @@ function scheduleRetry(reason) {
   clearTimeout(retryTimer);
   const wait = connect.backoff(attempt);
   attempt += 1;
-  showOffline(connect.pageState({ url: URL, reason, nextAt: Date.now() + wait, attempt, mac: MAC }));
+  showOffline(connect.pageState({ url: URL, reason, nextAt: Date.now() + wait, attempt, mac: MAC, privateSide: Boolean(PRIVATE_URL), mesh: MESH }));
   retryTimer = setTimeout(load, wait);
   // The local service is not up after a few tries (a login where launchd started it before its files were there):
   // start it, at most once a minute. kickstart without -k only starts it when it is not running.
@@ -529,6 +445,115 @@ function withTimeout(promise, ms, onTimeout) {
   ]);
 }
 
+// The Taskdesk network's helper (mesh.cjs): started before the first load and again whenever it stopped (the next retry
+// starts it). Its secret goes on every request of the app to the proxy (webRequest for the window, meshHeaders() for
+// the app's own calls); it ends with the app.
+let meshNode = null;
+let meshStarting = null;
+let meshHooked = false;
+function meshHeaders() {
+  return meshNode ? { [mesh.HEADER]: meshNode.secret } : {};
+}
+function ensureMesh() {
+  if (!MESH || meshNode) return Promise.resolve();
+  meshStarting ??= (async () => {
+    try {
+      // The saved port is taken by another program: take a free one, save it and start again on it (the page's own
+      // storage belongs to its address, so the port changes only then).
+      const port = await mesh.freePort(MESH.port);
+      if (port !== MESH.port) {
+        server.writeMesh(SERVER_FILE, { ...MESH, port });
+        console.log('[mesh] port taken, starting again on', port);
+        app.relaunch();
+        app.exit(0);
+        return;
+      }
+      const node = await mesh.start({
+        bin: mesh.helperPath(__dirname),
+        control: MESH.control,
+        target: MESH.target,
+        state: mesh.stateDir(app.getPath('userData'), MESH.control),
+        port,
+        log: (l) => console.log('[mesh]', l),
+      });
+      node.child.on('exit', (code) => {
+        console.log('[mesh] helper stopped', code ?? '');
+        if (meshNode === node) meshNode = null;
+        if (MAC) mesh.removeLive(MESH_LIVE);
+      });
+      meshNode = node;
+      console.log(`[mesh] up: ${mesh.serverName(MESH.target)} as ${node.ip || '?'} on ${node.listen}`);
+      if (MAC) mesh.writeLive(MESH_LIVE, { url: URL, secret: node.secret });
+      if (!meshHooked) {
+        meshHooked = true;
+        session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['http://127.0.0.1/*', 'ws://127.0.0.1/*'] }, (d, cb) =>
+          cb({ requestHeaders: mesh.withSecret(d.requestHeaders, d.url, ORIGIN, meshNode?.secret) }),
+        );
+      }
+      computer?.retryNow();
+    } finally {
+      meshStarting = null;
+    }
+  })();
+  return meshStarting;
+}
+function stopMesh() {
+  meshNode?.stop();
+  meshNode = null;
+  if (MAC && MESH) mesh.removeLive(MESH_LIVE);
+}
+
+/**
+ * A join code (pasted on the start page, or a taskdesk://join link): this computer joins the server's Taskdesk network
+ * once with its one-time key, the app saves the server and starts again on it. The key is used here only, never saved.
+ */
+let joining = false;
+async function joinServer(code) {
+  if (!win || joining) return;
+  let j;
+  const fail = (err, value = '') => {
+    joining = false;
+    if (process.env.TASKDESK_SMOKE === '1') {
+      console.log(`[smoke] join failed: ${err?.message || err}`);
+      return void app.exit(1);
+    }
+    showOffline({ ...connect.pageState({ url: URL, reason: { kind: 'noservice' }, mac: MAC, ask: true }), body: String(err?.message || err), server: value });
+  };
+  try {
+    j = mesh.parseJoin(code);
+  } catch (err) {
+    return fail(err);
+  }
+  joining = true;
+  clearTimeout(retryTimer);
+  retryTimer = null;
+  showingOffline = false;
+  showOffline({ ...connect.pageState({ url: URL, reason: { kind: 'joining' }, mac: MAC }), host: mesh.serverName(j.target) });
+  let node = null;
+  try {
+    const prev = MESH && MESH.control === j.control ? MESH.port : null;
+    const port = await mesh.freePort(prev || mesh.randomPort());
+    // The running helper of the same network holds the state folder: end it first.
+    if (MESH && MESH.control === j.control) stopMesh();
+    node = await mesh.start({ bin: mesh.helperPath(__dirname), control: j.control, target: j.target, key: j.key, state: mesh.stateDir(app.getPath('userData'), j.control), port, log: (l) => console.log('[mesh]', l) });
+    const ended = new Promise((r) => node.child.once('exit', r));
+    node.stop();
+    await Promise.race([ended, new Promise((r) => setTimeout(r, 5000))]);
+    server.writeMesh(SERVER_FILE, { control: j.control, target: j.target, port });
+    console.log(`[mesh] joined ${mesh.serverName(j.target)}`);
+  } catch (err) {
+    node?.stop();
+    return fail(err);
+  }
+  // The smoke test (CI) checks the join on its own and starts the app again itself.
+  if (process.env.TASKDESK_SMOKE === '1') {
+    console.log(`[smoke] joined ${mesh.serverName(j.target)}`);
+    return void app.exit(0);
+  }
+  app.relaunch({ args: process.argv.slice(1).filter((a) => !a.startsWith('--server=') && !/^taskdesk:\/\//i.test(a)) });
+  app.exit(0);
+}
+
 async function load() {
   if (!win || loading) return;
   loading = true;
@@ -536,18 +561,19 @@ async function load() {
   retryTimer = null;
   let status = null;
   try {
-    const res = await fetch(`${URL}/`, { method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(PROBE_MS) });
+    await ensureMesh();
+    const res = await fetch(`${URL}/`, { method: 'GET', headers: meshHeaders(), cache: 'no-store', signal: AbortSignal.timeout(PROBE_MS) });
     if (!res.ok) {
       status = res.status;
       throw new Error(String(res.status));
     }
     if (!win) return;
-    await withTimeout(win.loadURL(URL), LOAD_MS, () => win?.webContents.stop());
+    await withTimeout(win.loadURL(meshNode ? mesh.firstPage(URL, meshNode.secret) : URL), LOAD_MS, () => win?.webContents.stop());
     attempt = 0;
     showingOffline = false;
     void checkServiceVersion();
   } catch {
-    if (win) scheduleRetry(connect.reasonOf({ url: URL, online: net.isOnline(), status }));
+    if (win) scheduleRetry(connect.reasonOf({ url: URL, online: net.isOnline(), status, mesh: !!MESH }));
   } finally {
     loading = false;
   }
@@ -562,7 +588,7 @@ async function checkServiceVersion() {
   let status = 0;
   let body = null;
   try {
-    const res = await fetch(`${URL}/api/version`, { headers: { 'x-taskdesk': '1' }, cache: 'no-store', signal: AbortSignal.timeout(PROBE_MS) });
+    const res = await fetch(`${URL}/api/version`, { headers: { 'x-taskdesk': '1', ...meshHeaders() }, cache: 'no-store', signal: AbortSignal.timeout(PROBE_MS) });
     status = res.status;
     body = await res.json().catch(() => null);
   } catch {
@@ -598,11 +624,12 @@ function watchNetwork() {
 function setServer(url) {
   let value = '';
   try {
-    value = new globalThis.URL(url).searchParams.get('url') || '';
+    value = (new globalThis.URL(url).searchParams.get('url') || '').trim();
+    if (mesh.looksLikeJoin(value)) return void joinServer(value);
     if (!/^https?:\/\//i.test(value)) value = `https://${value}`;
     server.write(SERVER_FILE, value);
   } catch (err) {
-    const state = connect.pageState({ url: URL, reason: { kind: 'starting' }, mac: MAC });
+    const state = connect.pageState({ url: URL, reason: { kind: 'noservice' }, mac: MAC, ask: true });
     showOffline({ ...state, body: String(err?.message || err), server: value });
     return;
   }
@@ -618,7 +645,6 @@ function createWindow() {
     win.show();
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url === 'taskdesk://tile') { void tile(); return { action: 'deny' }; }
     if (url === 'taskdesk://private') { openPrivate(); return { action: 'deny' }; }
     if (url.startsWith('taskdesk://private-task?')) { void startPrivateTask(url); return { action: 'deny' }; }
     openInChrome(url);
@@ -635,6 +661,12 @@ function createWindow() {
       setServer(url);
       return;
     }
+    // The server is down: the Mac's own Taskdesk (the private window) keeps the local tasks going.
+    if (url.startsWith(connect.LOCAL_URL)) {
+      e.preventDefault();
+      openPrivate();
+      return;
+    }
     if (!sameOrigin(url) && !url.startsWith('data:')) {
       e.preventDefault();
       openInChrome(url);
@@ -643,7 +675,7 @@ function createWindow() {
   // The service restarted: reconnect instead of showing an error page.
   win.webContents.on('did-fail-load', (_e, code, _desc, url, isMainFrame) => {
     if (!isMainFrame || code === -3 || loading || retryTimer || String(url).startsWith('data:')) return;
-    scheduleRetry(connect.reasonOf({ url: URL, online: net.isOnline() }));
+    scheduleRetry(connect.reasonOf({ url: URL, online: net.isOnline(), mesh: !!MESH }));
   });
   // White window guards. The page process crashed or was killed (memory pressure, GPU): load again.
   win.webContents.on('render-process-gone', (_e, details) => {
@@ -672,7 +704,7 @@ function createWindow() {
     win = null;
   });
   // Show "Connecting…" at once (the window would stay hidden while a slow first try runs), then connect.
-  showOffline(connect.pageState({ url: URL, reason: { kind: 'connecting' }, mac: MAC }));
+  showOffline(connect.pageState({ url: URL, reason: { kind: 'connecting' }, mac: MAC, mesh: MESH }));
   load();
 }
 
@@ -758,7 +790,6 @@ function openPrivate() {
   taskbarDetails(privateWin);
   privateWin.once('ready-to-show', () => privateWin?.show());
   privateWin.webContents.setWindowOpenHandler(({ url }) => {
-    if (url === 'taskdesk://tile') { void tile(); return { action: 'deny' }; }
     if (url !== 'taskdesk://private') openInChrome(url);
     return { action: 'deny' };
   });
@@ -943,14 +974,27 @@ async function confirmOnComputer({ task, command, kind, timeoutMs }) {
     if (parent && !parent.isDestroyed()) parent.flashFrame(false);
   }
 }
+// Cua Driver for the agents' computer use on this PC (cuadriver.cjs): installed and kept current on Windows, found on
+// Linux when the person installed it. Quiet; its steps go to the app's log.
+let cua = null;
 function startComputer() {
-  if (!computerAgent.shouldRun({ url: URL })) return;
+  if (!computerAgent.shouldRun({ url: URL, mesh: !!MESH })) return;
+  const where = computerAgent.platformName();
+  cua = cuaDriver.createKeeper({
+    platform: where,
+    stateFile: path.join(app.getPath('userData'), 'cua-driver.json'),
+    log: (...a) => console.log('[cua]', ...a),
+    onChange: () => computer?.refresh(),
+  });
+  cua.start();
   computer = computerAgent.createAgent({
+    cua: () => cua?.path() ?? null,
     server: URL,
     version: app.getVersion(),
     confirm: confirmOnComputer,
     // The app's own files (its server address, its window state) are not for agents.
     refused: [app.getPath('userData')],
+    headers: meshHeaders,
     log: (...a) => console.log('[computer]', ...a),
     onStatus: (s) => (console.log(`[computer] ${s.state}${s.error ? `: ${s.error}` : ''}`), menu()),
   });
@@ -1017,6 +1061,8 @@ function menu() {
         item('New Task', 'new', 'Cmd+N'),
         ...(PRIVATE_URL ? [{ label: 'New Private Task (Only This Computer)…', click: () => openPrivate() }] : []),
         item('Command Palette…', 'palette', 'Cmd+K'),
+        { type: 'separator' },
+        { label: 'Change Server…', click: () => changeServer() },
       ],
     }]),
     { role: 'editMenu' },
@@ -1068,7 +1114,6 @@ function menu() {
     {
       label: 'Window',
       submenu: [
-        { label: 'Taskdesk Left, Chrome Right', accelerator: platform.accel('Alt+Cmd+L'), click: () => tile() },
         ...(PRIVATE_URL ? [{ label: 'Private Sessions (Only This Computer)', accelerator: 'Alt+Cmd+P', click: () => openPrivate() }] : []),
         { type: 'separator' },
         { role: 'minimize' },
@@ -1089,16 +1134,46 @@ app.on('second-instance', (_e, argv) => {
     if (win.isMinimized()) win.restore();
     win.focus();
   }
-  if (LINUX) openProtocol(linux.protocolUrl(argv));
+  // Windows and Linux hand a taskdesk:// link to the running app as an argument; the Mac through open-url.
+  if (!MAC) openProtocol(linux.protocolUrl(argv));
+});
+app.on('open-url', (e, url) => {
+  e.preventDefault();
+  openProtocol(url);
 });
 
-// Linux: the desktop opens a taskdesk:// link with the app (the .desktop entry's handler). Tiling works as from the
-// page; any other link brings Taskdesk forward.
-function openProtocol(url) {
+// A taskdesk:// link opened with the app (Linux: the .desktop entry's handler; Windows: the protocol in the registry;
+// Mac: the app's Info.plist). A join code asks once, then joins (joinServer); any other
+// link brings Taskdesk forward. A link that comes before the window waits for it.
+let pendingLink = null;
+async function openProtocol(url) {
   if (!url) return;
   console.log('[link]', url.split('?')[0]);
-  if (url === 'taskdesk://tile') void tile();
-  else if (win) win.show();
+  if (!win) {
+    pendingLink = url;
+    return;
+  }
+  if (win.isMinimized()) win.restore();
+  win.show();
+  if (!mesh.looksLikeJoin(url)) return;
+  // A link can come from anywhere (a web page, a mail): switching the app's server needs the person's own yes.
+  let name = '';
+  try {
+    name = mesh.serverName(mesh.parseJoin(url).target);
+  } catch (err) {
+    return void joinServer(url); // shows why on the start page
+  }
+  const current = MESH ? mesh.serverName(MESH.target) : server.read(SERVER_FILE) ? new globalThis.URL(URL).host : '';
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'question',
+    message: `Join the Taskdesk server ${name}?`,
+    detail: `This computer joins the server's Taskdesk network, and Taskdesk opens on it${current && current !== name ? ` instead of ${current}` : ''}. Only join with a code you made yourself in Settings › Taskdesk network.`,
+    buttons: ['Join', 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true,
+  });
+  if (response === 0) void joinServer(url);
 }
 
 // The local service (launchd dev.taskdesk.service) also runs the Mac agent: the link that lets a Taskdesk server use
@@ -1135,13 +1210,17 @@ function keepServiceLoaded() {
   });
 }
 
-// File › Change Server… (Windows, Linux): the start page with the address field, the current address filled in.
+// File › Change Server… (every computer, also Settings › General): the start page with the address field (a join code
+// from Settings › Taskdesk network works too), the current address filled in, and a Cancel back to it.
 function changeServer() {
   if (!win) return;
   clearTimeout(retryTimer);
   retryTimer = null;
   showingOffline = false;
-  showOffline({ ...connect.pageState({ url: URL, reason: { kind: 'starting' }, mac: MAC }), body: 'Enter the address of your Taskdesk server. Taskdesk starts again on it.' });
+  showOffline({
+    ...connect.pageState({ url: URL, reason: { kind: 'starting' }, mac: MAC, changing: true }),
+    body: 'Enter the address of your Taskdesk server, or paste a join code from Settings › Taskdesk network. Taskdesk starts again on it.',
+  });
 }
 
 // TASKDESK_SMOKE=1 (CI, scripts/build-desktop.mjs): start, draw the first page, quit. Exit code 0 when the window drew.
@@ -1151,13 +1230,20 @@ if (process.env.TASKDESK_SMOKE === '1') {
       console.log('[smoke] no page after 60 s');
       app.exit(1);
     }, 60_000);
+    // TASKDESK_SMOKE_SERVICE=1: wait for the service's own page, not the start page (the Taskdesk network check in CI).
+    const wantService = process.env.TASKDESK_SMOKE_SERVICE === '1';
+    // With TASKDESK_JOIN the join ends the smoke test itself (joinServer).
+    const joinSmoke = !!process.env.TASKDESK_JOIN;
     const check = setInterval(async () => {
-      if (!win || win.webContents.isLoading()) return;
+      if (!win || win.webContents.isLoading() || joinSmoke) return;
+      const onStart = win.webContents.getURL().startsWith('data:');
+      if (wantService && onStart) return;
       const drawn = await win.webContents.executeJavaScript('document.body ? document.body.innerText.length : 0').catch(() => 0);
       if (!drawn) return;
       clearInterval(check);
       clearTimeout(fail);
-      console.log(`[smoke] ok: ${process.platform}, ${app.getVersion()}, page drawn (${drawn} chars)`);
+      const title = await win.webContents.executeJavaScript('document.title').catch(() => '');
+      console.log(`[smoke] ok: ${process.platform}, ${app.getVersion()}, page drawn (${drawn} chars, ${onStart ? 'start page' : `service${MESH ? ' over the Taskdesk network' : ''}`}, "${title}")`);
       app.exit(0);
     }, 500);
   });
@@ -1183,6 +1269,27 @@ app.whenReady().then(() => {
   setupArtifactSession();
   menu();
   createWindow();
+  // taskdesk:// links (join codes) open with this app on every platform (the Mac also needs its Info.plist entry,
+  // install.sh; Linux the .desktop entry, linux.cjs). Windows: the registry entry names this executable, so it is set
+  // again on every start (an update moves the app to a new folder).
+  if ((MAC || WIN) && app.isPackaged && process.env.TASKDESK_SMOKE !== '1') {
+    try {
+      app.setAsDefaultProtocolClient('taskdesk');
+    } catch (err) {
+      console.log('[link]', err?.message || err);
+    }
+  }
+  if (WIN) void openProtocol(linux.protocolUrl(process.argv));
+  // TASKDESK_JOIN=<join code> (a scripted install, the CI check): join at start without asking. In the environment,
+  // never on the command line (ps shows that), and not passed on to what the app starts.
+  const joinCode = process.env.TASKDESK_JOIN;
+  delete process.env.TASKDESK_JOIN;
+  if (joinCode) setTimeout(() => void joinServer(joinCode), 500);
+  if (pendingLink) {
+    const l = pendingLink;
+    pendingLink = null;
+    setTimeout(() => void openProtocol(l), 1500);
+  }
   try {
     startComputer();
   } catch (err) {
@@ -1190,6 +1297,7 @@ app.whenReady().then(() => {
   }
   dict = dictation.setup({
     serviceUrl: URL,
+    serviceHeaders: meshHeaders,
     getMainWindow: () => win,
     helperPath: path.join(__dirname, 'taskdesk-fn'),
     log: (...a) => {
@@ -1266,9 +1374,8 @@ app.whenReady().then(() => {
     menu();
     openProtocol(linux.protocolUrl(process.argv));
   }
-  if (readPrefs().chromeAtStart !== false && process.env.TASKDESK_SMOKE !== '1') setTimeout(placeChrome, 800);
 });
-app.on('before-quit', () => (dict?.quit(), computer?.stop()));
+app.on('before-quit', () => (dict?.quit(), cua?.stop(), computer?.stop(), stopMesh()));
 // The GPU process restarted (sleep, display change): the window repaints, else it can stay white.
 app.on('child-process-gone', (_e, details) => {
   if (details.type === 'GPU') setTimeout(() => win?.webContents.invalidate(), 500);

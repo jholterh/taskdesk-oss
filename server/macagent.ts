@@ -21,7 +21,7 @@ import { WebSocket } from 'ws';
 import { relayPasskey } from './macbrowser.ts';
 import { loginsAskHere, loginsDismissHere, loginsKeyFile, loginsKeyForPairing } from './loginsmac.ts';
 import { dismissAsk, onAsk, onChange, onRead, doneFile, onRun, setConfig, startItems, syncNow, tokensFile, shareWithPhone, configDue } from './macitemlogins.ts';
-import { channelServer, refusePrivatePath } from './private.ts';
+import { channelServer, meshHeaders, refusePrivatePath } from './private.ts';
 import { ACTIONS, actionArgv, checkAction } from './macactions.ts';
 import { availableMb } from './places.ts';
 import { setChannelBusy } from './awake.ts';
@@ -64,6 +64,34 @@ let ws: WebSocket | null = null;
 const AGENT = randomUUID();
 /** Sends on the channel that is open now (a command outlives the connection it came on). */
 const sendNow = (m: unknown) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(m));
+
+/** Questions to the server (askServer) waiting for its `answer`. */
+const waiting = new Map<string, (m: Record<string, unknown>) => void>();
+
+/** Asks the server over the channel (a `t` of its own) and waits for its answer; null without a connection or after `ms`. */
+export function askServer(m: { t: string } & Record<string, unknown>, ms = 8_000): Promise<Record<string, unknown> | null> {
+  if (status.state !== 'connected') return Promise.resolve(null);
+  const id = randomUUID();
+  return new Promise((resolve) => {
+    const done = (r: Record<string, unknown> | null) => {
+      clearTimeout(timer);
+      waiting.delete(id);
+      resolve(r);
+    };
+    const timer = setTimeout(() => done(null), ms);
+    timer.unref();
+    waiting.set(id, done);
+    if (ws?.readyState !== WebSocket.OPEN) return done(null);
+    sendNow({ ...m, id });
+  });
+}
+
+/** Tells the server something on the channel, without an answer; false without a connection. */
+export function tellServer(m: { t: string } & Record<string, unknown>): boolean {
+  if (status.state !== 'connected' || ws?.readyState !== WebSocket.OPEN) return false;
+  sendNow(m);
+  return true;
+}
 
 /**
  * The server's commands: running, or done with the result kept until the server acknowledges it. A reconnect does
@@ -180,7 +208,8 @@ export function stopMacAgent() {
 
 function connect(server: string) {
   status.state = 'connecting';
-  const sock = new WebSocket(channelUrl(server), { headers: { 'x-taskdesk': '1' }, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024 });
+  // A server on the Taskdesk network: through the Mac app's proxy, with its secret (private.ts meshHeaders).
+  const sock = new WebSocket(channelUrl(server), { headers: { 'x-taskdesk': '1', ...meshHeaders(server) }, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024 });
   ws = sock;
   const send = (m: unknown) => sock.readyState === sock.OPEN && sock.send(JSON.stringify(m));
   let stats: NodeJS.Timeout | null = null;
@@ -270,6 +299,7 @@ function connect(server: string) {
       const v = (m as Record<string, unknown>).vault;
       if (typeof v === 'string' && v.length <= 80) void syncNow(sendNow, v);
     }
+    else if (m.t === 'answer' && typeof m.id === 'string') waiting.get(m.id)?.(m as Record<string, unknown>);
     else if (m.t === 'ack' && typeof m.id === 'string') {
       if (jobs.get(m.id)?.state === 'done') jobs.delete(m.id);
       // Restart once every command ended and the server has all results (the restart would lose the others).

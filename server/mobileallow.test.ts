@@ -51,6 +51,12 @@ test('the phone manages a Bot: settings, End Bot, rename, its routines', () => {
   for (const a of ['unschedule', 'delete', 'command', 'terminal']) assert.equal(ok('POST', `/api/tasks/t1/${a}`), false, a);
 });
 
+test('the phone starts a task that waits for room and says the computer closes', () => {
+  assert.equal(ok('POST', '/api/tasks/t1/start-now'), true);
+  assert.equal(ok('GET', '/api/tasks/t1/start-now'), false);
+  assert.equal(ok('POST', '/api/mac/closing'), true);
+});
+
 test('the phone reads providers and their usage limits, nothing else of the providers API', () => {
   assert.equal(ok('GET', '/api/providers'), true);
   for (const [m, p] of [
@@ -77,4 +83,25 @@ test('the phone may read the Usage page, not pick a plan', () => {
   assert.equal(ok('POST', '/api/usage'), false);
   assert.equal(ok('POST', '/api/usage/plan'), false);
   assert.equal(ok('GET', '/api/usage/plan'), false);
+});
+
+test('the phone may compact a task (the iPhone\'s Compact session)', () => {
+  assert.equal(ok('POST', '/api/tasks/abc12345/compact'), true);
+});
+
+test('the phone reads, adds and changes issues; groups, labels, delete and the Linear import stay on the web', () => {
+  assert.equal(ok('GET', '/api/issues'), true);
+  assert.equal(ok('POST', '/api/issues'), true);
+  assert.equal(ok('GET', '/api/issues/TAS-2'), true);
+  assert.equal(ok('POST', '/api/issues/TAS-2'), true);
+  for (const [m, p] of [
+    ['DELETE', '/api/issues/TAS-2'],
+    ['POST', '/api/issues/groups'],
+    ['POST', '/api/issues/groups/g1'],
+    ['POST', '/api/issues/labels'],
+    ['DELETE', '/api/issues/labels/bug'],
+    ['POST', '/api/issues/restore'],
+    ['POST', '/api/issues/import/linear'],
+    ['GET', '/api/issues/TAS-2/extra'],
+  ]) assert.equal(ok(m, p), false, `${m} ${p}`);
 });

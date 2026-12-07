@@ -53,7 +53,13 @@ struct TaskItem: Codable, Identifiable, Equatable {
     var now: NowLine?
     /// A Bot's work list (web/worklist.ts): its one-off work, Backlog · In progress · Done; the routines are `workflow`.
     var work: [WorkItem]?
+    /// The pages an agent opened in the preview (`ui` open_artifact), newest first, at most 8 (Previews.swift).
+    var previews: [TaskPreview]?
+    /// Waiting for room (server/placement.ts): neither the server nor the person's computer has room; Start now
+    /// (POST /api/tasks/:id/start-now) starts it on the server.
+    var placeWait: PlaceWait?
 
+    struct PlaceWait: Codable, Equatable { var since: Double; var reason: String }
     struct OpenTodo: Codable, Equatable { var i: Int; var text: String; var due: String?; var remind: [Int]?; var group: String?; var agentTask: String? }
     struct DoneTodo: Codable, Equatable { var i: Int; var text: String; var at: Double }
     struct NowLine: Codable, Equatable {
@@ -154,6 +160,28 @@ struct OwnTodo: Codable, Hashable, Identifiable {
     var done: Bool?; var doneAt: Double?; var taskId: String?; var agentTask: String?; var at: Double
 }
 struct TodosPage: Codable { var todos: [OwnTodo]; var groups: [TodoGroup] }
+/// Issues (server/issues.ts, docs/todos.md): the to-dos grown into an issue tracker, shared with the team.
+struct Issue: Codable, Hashable, Identifiable {
+    var id: String; var key: String; var text: String; var notes: String?
+    /// backlog, todo, progress, review, done, canceled (web/issues.ts ISSUE_STATUSES).
+    var status: String
+    /// 0 none, 1 urgent, 2 high, 3 medium, 4 low.
+    var priority: Int
+    var labels: [String]
+    var group: String?
+    /// A person's id, "agent", or nil (nobody yet).
+    var assignee: String?
+    var creator: String?
+    var due: String?
+    var taskId: String?; var agentTask: String?
+    var order: Double?
+    var doneAt: Double?
+    var at: Double; var updatedAt: Double
+}
+struct IssueGroup: Codable, Hashable, Identifiable { var id: String; var name: String; var color: String; var key: String; var shared: Bool? }
+struct IssueLabel: Codable, Hashable { var name: String; var color: String }
+struct IssuePerson: Codable, Hashable { var id: String; var name: String }
+struct IssueList: Codable, Equatable { var issues: [Issue]; var groups: [IssueGroup]; var labels: [IssueLabel]; var people: [IssuePerson]; var me: String }
 /// kind "remind": hides the task until `at`, then it comes back (or the agent goes on with `reply`).
 struct NextStep: Codable, Hashable { var label: String; var description: String?; var kind: String; var reply: String?; var prompt: String?; var at: String? = nil }
 struct LinkItem: Codable, Hashable { var label: String; var url: String }
@@ -674,6 +702,10 @@ struct API {
         if let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { body["prompt"] = note.trimmingCharacters(in: .whitespacesAndNewlines) }
         return try JSONDecoder().decode(TaskItem.self, from: await send("/api/tasks", method: "POST", body: body))
     }
+    // Issues (routes/issues.ts): the list with groups, labels and people; a new issue; changes by id (or key).
+    func issues() async throws -> IssueList { try JSONDecoder().decode(IssueList.self, from: await send("/api/issues", timeout: 6)) }
+    func addIssue(_ body: [String: Any]) async throws -> Issue { try JSONDecoder().decode(Issue.self, from: await send("/api/issues", method: "POST", body: body)) }
+    func editIssue(_ ref: String, _ body: [String: Any]) async throws { _ = try await send("/api/issues/\(ref.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? ref)", method: "POST", body: body) }
     func addTodoGroup(_ name: String) async throws -> TodoGroup { try JSONDecoder().decode(TodoGroup.self, from: await send("/api/todos/groups", method: "POST", body: ["name": name])) }
     func deleteTodoGroup(_ id: String) async throws { _ = try await send("/api/todos/groups/\(id)", method: "DELETE") }
 

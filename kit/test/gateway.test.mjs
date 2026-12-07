@@ -200,6 +200,45 @@ test("an OAuth connector: the server's login, renewed only by the gateway (rotat
   }
 })
 
+test('an open connector: no sign-in; one made anyway is used; a 401 later makes it a login connector to sign in', async () => {
+  const s = await service()
+  s.valid = null
+  const { g, u: base, store } = await start({ op: { type: 'http', url: s.url, login: 'open' } })
+  // The fake answers only "Bearer <valid>"; an open server answers without one, so let it take none first.
+  const open = http.createServer((req, res) => {
+    s.seen.push(req.headers.authorization ?? '')
+    req.resume().on('end', () => (s.valid === null ? res.writeHead(200, { 'content-type': 'application/json' }).end('{"jsonrpc":"2.0","id":1,"result":{}}') : res.writeHead(401).end()))
+  })
+  open.listen(0, '127.0.0.1')
+  await listening(open)
+  const cfg = path.join(store.dir, 'connectors.json')
+  fs.writeFileSync(cfg, JSON.stringify({ connectors: { op: { type: 'http', url: `http://127.0.0.1:${open.address().port}/mcp`, login: 'open' } } }))
+  try {
+    assert.equal((await post(`${base}/mcp/op`, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 200)
+    assert.deepEqual(s.seen, [''], 'no authorization header for an open server')
+    assert.equal(gw.isOpen(store.connectors().op, store.logins().op), true)
+    // The server now asks for a sign-in: a 502 with the fix (never a 401), and the connector is no longer open.
+    s.valid = 'needs-one'
+    const r = await post(`${base}/mcp/op`, { jsonrpc: '2.0', id: 2, method: 'ping' })
+    assert.equal(r.status, 502)
+    assert.match((await r.json()).error.message, /now asks for a sign-in/)
+    const l = store.logins().op
+    assert.equal(l.needsLogin, true)
+    assert.equal(gw.isOpen(store.connectors().op, l), false)
+    assert.equal(gw.loginState(l), 'needs-login', 'shown as a connector to sign in')
+    // A sign-in made later replaces the entry: the token is used from then on.
+    store.saveLogin('op', { serverUrl: s.url, clientId: 'cid', accessToken: 'tok', expiresAt: Date.now() + 3600e3 })
+    assert.equal(gw.isOpen(store.connectors().op, store.logins().op), false)
+    s.seen.length = 0
+    await post(`${base}/mcp/op`, { jsonrpc: '2.0', id: 3, method: 'ping' })
+    assert.equal(s.seen[0], 'Bearer tok')
+  } finally {
+    await g.close()
+    await s.close()
+    await new Promise(r => open.close(r))
+  }
+})
+
 test('a connector with a key: headers filled in on the server', async () => {
   const seen = []
   const up = http.createServer((req, res) => {
@@ -490,6 +529,26 @@ test('gateway login: a bot check in front of the registration says so (Vercel fi
   await assert.rejects(gw.startLogin('bc', { redirect: 'https://x.example.com/cb', f }), /bc: the service's bot protection blocks this server's address \(403\)/)
   assert.equal(gw.botCheck(new Response('', { status: 403 })), false)
   assert.equal(gw.botCheck(new Response('', { status: 403, headers: { 'cf-mitigated': 'challenge' } })), true)
+})
+
+test('gateway login: an OAuth app of your own (no registration; its secret from the key store)', async () => {
+  fs.mkdirSync(process.env.TASKDESK_KIT_HOME, { recursive: true })
+  fs.writeFileSync(path.join(process.env.TASKDESK_KIT_HOME, 'connectors.json'), JSON.stringify({ connectors: { own: { type: 'http', url: 'https://own.example.com/mcp', oauthClient: { id: 'my-app', secret: '${OWN_OAUTH_CLIENT_SECRET}' } } } }))
+  const calls = []
+  const f = async (u) => {
+    const p = new URL(u).pathname
+    calls.push(p)
+    if (p.startsWith('/.well-known/oauth-authorization-server')) return Response.json({ issuer: 'https://own.example.com', authorization_endpoint: 'https://own.example.com/authorize', token_endpoint: 'https://own.example.com/token' })
+    return new Response('', { status: 404 })
+  }
+  await assert.rejects(gw.startLogin('own', { redirect: 'https://x.example.com/cb', f }), /secret is not stored: taskdesk secret set OWN_OAUTH_CLIENT_SECRET/)
+  const store = path.join(process.env.TASKDESK_KIT_HOME, 'secrets.json')
+  const before = fs.existsSync(store) ? JSON.parse(fs.readFileSync(store, 'utf8')) : {}
+  fs.writeFileSync(store, JSON.stringify({ ...before, taskdesk: { ...(before.taskdesk ?? {}), OWN_OAUTH_CLIENT_SECRET: 'shh' } }))
+  const st = await gw.startLogin('own', { redirect: 'https://x.example.com/cb', f })
+  assert.equal(new URL(st.url).searchParams.get('client_id'), 'my-app')
+  assert.ok(!calls.includes('/register'), 'no client registration')
+  assert.doesNotMatch(JSON.stringify(st), /shh/)
 })
 
 import { spawn as require_spawn } from 'node:child_process'

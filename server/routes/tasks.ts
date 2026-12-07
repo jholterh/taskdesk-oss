@@ -521,7 +521,7 @@ export function register(router: Router) {
   router.add(async (ctx, req, res, url) => {
     const { parts, method } = route(req, url);
     if (parts[1] === 'tasks' && parts.length === 2) {
-      if (method === 'GET') return json(res, 200, ctx.actor.kind === 'agent' ? listTasks() : tasksFor(ctx.person));
+      if (method === 'GET') return json(res, 200, ctx.actor.kind === 'agent' ? listTasks().filter((t) => can(ctx, t, 'read')) : tasksFor(ctx.person));
       if (method === 'POST') {
         const body = await readBody(req);
         const me = ctxPerson(ctx);
@@ -591,7 +591,7 @@ export function register(router: Router) {
         const again = asked ? getTask(asked) : undefined;
         if (again) return again.prompt === prompt && again.owner === origin(ctx).owner ? json(res, 200, again) : json(res, 409, { error: 'This task id is taken.' });
         // The WhatsApp chat (whatsapp.ts) starts its task here too: it is marked, so the agent knows where it writes.
-        const channel = body.channel === 'whatsapp' ? ({ channel: 'whatsapp', title: 'WhatsApp' } as const) : {};
+        const channel = body.channel === 'whatsapp' ? ({ channel: 'whatsapp', title: typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 60) : 'WhatsApp' } as const) : {};
         const task = createTask({ id: asked, prompt, cwd, provider, model, ...(auto ? { route: { pick: 'pending' } as const } : {}), ...(place === AUTO ? {} : { place }), ...(voice && !prompt ? { title: VOICE_TITLE } : {}), ...(fromTodo ? { title: fromTodo.todo.text.slice(0, 90) } : {}), ...channel, ...origin(ctx) });
         if (fromTodo) {
           fromTodo.link(task.id);
@@ -869,8 +869,8 @@ export function register(router: Router) {
           if ((task.place ?? 'mac') === p.id) return json(res, 200, { ok: true, place: p.id });
           // An agent moves a task to the person's Mac only when they let their Mac run without asking (their setting,
           // never the agent's); else the owner allows it on a card. Another person's move always gets the card.
-          if (p.mac && (ctx.actor.kind === 'agent' || (isMultiplayer() && (task.owner ?? null) !== ctx.person))) {
-            const own = ctx.actor.kind === 'agent' && (ctx.person ?? null) === (task.owner ?? null);
+          if (p.mac && (ctx.actor.kind === 'agent' || !!ctx.via || (isMultiplayer() && (task.owner ?? null) !== ctx.person))) {
+            const own = (ctx.actor.kind === 'agent' || !!ctx.via) && (ctx.person ?? null) === (task.owner ?? null);
             if (!own || !macAuto(task.owner ?? null).on) {
               const r = proposeMacMove(task, p.name);
               return json(res, r.ok ? 202 : 409, { asked: r.ok, text: r.text });

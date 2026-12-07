@@ -19,14 +19,14 @@ every platform: `web/view.cases.json` (which list a task is in) runs in `android
 | `API.swift` (models, `Pairing`, client) | `api/` (kotlinx.serialization models, OkHttp client) | Same JSON, unknown fields ignored. |
 | Keychain token (`Pairing.writeToken`) | Android Keystore AES key + an encrypted file | Token never in plain preferences or backups. |
 | `taskdesk://pair?host&port&token` (QR from ⇧I) | Same link: the pairing screen scans it (CameraX + ZXing, `ui/QrScanner.kt`), intent filter on `taskdesk://pair`, "Enter the details instead" (fields or pasted link) | Scanned in the app first; the camera app can open it too. Only tailnet hosts (`isTailnet`). |
-| `Store.swift` (poll every 4 s, optimistic) | `Store` (ViewModel + StateFlow, poll every 4 s while in front) | Same rules, `Optimistic.swift` → `optimistic.kt`. |
-| `TaskListView.swift` (TabView, segments Active · Later · Archive · Flows) | `NavigationBar` Tasks · To-dos · Browser · Settings, segmented buttons | Material 3; two panes on wide screens (`ListDetailPaneScaffold`). |
+| `Store.swift` (poll every 4 s, optimistic) | `Store` (ViewModel + StateFlow, poll every 4 s while in front) | Same rules; the optimistic changes live in `Store.kt` (no file of their own), sends in order (`Store.inOrder`, like web/sendorder.ts). |
+| `TaskListView.swift` (TabView, segments Active · Later · Archive · Flows) | `NavigationBar` Tasks · To-dos · Browser (only when the server has a server browser) · Settings, segmented buttons | Material 3; one pane at a time, no two-pane layout yet. |
 | `TaskDetailView.swift` (chat), `Markdown.swift` | `ChatScreen`, a small Markdown renderer | Same events as `slimEvents`. |
 | `Dock.swift` (question card, done card, "?", remind chips, commands) | `Dock.kt` | docs/cards.md is the spec for both. |
 | `Todos.swift` | `TodosScreen` | `/api/todos`. |
-| `VoiceNote.swift`, `VoiceOutbox.swift`, `Dictation.swift` | `AudioRecord` 16 kHz mono WAV → `/api/voice`, outbox in a Room table | Same server side (voice.ts). |
+| `VoiceNote.swift`, `VoiceOutbox.swift`, `Dictation.swift` | `AudioRecord` 16 kHz mono WAV (`Voice.kt`) → `/api/voice`; later sends wait for it (`Store.inOrder`), the chat's offline cache is `ChatCache.kt` | Same server side (voice.ts). |
 | `Push.swift` (APNs, categories, actions, retract) | `FirebaseMessagingService`, notification channels per kind, actions | Data-only messages: the app builds the notification itself. |
-| `MediaViewer.swift`, `AttachmentDraft.swift`, `FilePaste.swift` | Coil + a zoomable pager; Photo Picker; share target | `/media`, `/api/upload`. |
+| `MediaViewer.swift`, `AttachmentDraft.swift`, `FilePaste.swift` | `MediaLoader` (no image library) + a zoomable pager; Photo Picker; share target | `/media`, `/api/upload`. |
 | `UsageView.swift`, `BotSheet.swift`, Behavior settings | Same screens | Read only, as on the iPhone. |
 | `LiveBrowserView.swift`, `LiveVideo.swift` | `LiveBrowser.kt` (WebSocket `/browser/<profile>` with a ticket), `LiveVideo.kt`, `ui/LiveBrowserScreen.kt`, `ui/LiveKeys.kt`, pure rules in `Live.kt` | Same listener upgrade (`mobileUpgrade`), no new server rights. |
 | Protected: `VaultView`, `ApprovalPrompt`, `ApproveActions`, `MacGuard`, `WebLogins`, `OnePassword`, `SMSCodes` | Keystore (StrongBox when there) P-256 keys bound to `BiometricPrompt` | ECDSA P-256 / SHA-256 DER and the ECIES of `sealed.ts` work with Keystore (ECDH from API 31). The 1Password SDK and the Mac guard pairing are the biggest pieces. |
@@ -66,7 +66,7 @@ then the app installs as an APK from the GitHub Actions run and works without pu
 - Package `dev.taskdesk.mobile` (like the iPhone's default bundle id); forks change `applicationId`.
 - Firebase values come from Gradle properties (`taskdesk.fcm.*`), not a checked-in `google-services.json`: a build
   without them runs without push, like an iPhone build without the push entitlement.
-- Polling every 4 s like the iPhone; no WebSocket to the phone listener (it has none).
+- Polling every 4 s like the iPhone; no WebSocket for the task lists (the phone listener has none). Only the server browser's live view uses a WebSocket (phase 5).
 - Every dependency pinned to an exact version that is at least 3 days old (the repo's supply-chain rule), Gradle wrapper
   with its checksum.
 - Cleartext HTTP is allowed in the network security config, because a Tailscale IP range cannot be listed there; the
@@ -90,7 +90,7 @@ then the app installs as an APK from the GitHub Actions run and works without pu
 
 ## Decisions taken in phase 3
 
-- Three tabs at the bottom: Tasks, To-dos, Settings. Usage lives in Settings, next to Behavior and this phone (Unpair
+- Three tabs at the bottom: Tasks, To-dos, Settings (phase 5 added Browser as a fourth, shown only when the server has a server browser). Usage lives in Settings, next to Behavior and this phone (Unpair
   moved there from the list's menu).
 - Model: New task has a Model picker (Default, Automatic, every model of `GET /api/models` as "Provider · Model"); a
   task's ⋮ menu has Model…, which posts the `model` action (`provider: "auto"` for Automatic). The phone listener allows
@@ -116,6 +116,18 @@ then the app installs as an APK from the GitHub Actions run and works without pu
 - Offline: when the Taskdesk does not answer, the app shows what it has and sends nothing ("Offline · view only").
   The task list and the last 30 chats (400 events each) are kept in the app's own files (`ChatCache.kt`, never backed
   up), so the app opens on them at once; Unpair deletes them.
+
+## Issues tab
+
+- The issue tracker (docs/todos.md, `GET /api/issues`) as its own tab between To-dos and Browser, shown only while the
+  phone listener answers it (a 404 or 403 hides it). The board shows one lane at a time (segments Backlog · You ·
+  Agents · Done; Done is the last 14 days with "Show older"), the second view is the list by status (Done and Canceled
+  folded); the view, the lane and Mine · Agents · All are kept on the phone. Group chips and search filter both.
+- A swipe to the right marks an issue done (Undo in the toast); a tap opens its page (title, notes, status, priority,
+  who does it, group, labels). "Agent" as who does it, or "Start with an agent", starts the agent's task through the
+  to-do call (`POST /api/tasks` with `todo: {id}`) and opens it; an Agents row shows that task's live state.
+- A new issue without group and labels goes with `tidy`, like the web's quick add. The rules are a port of
+  `web/issues.ts` (`IssueRules.kt`, tested in `IssueRulesTest`): change them together.
 
 ## Decisions taken in phase 4 (Protected)
 
@@ -200,6 +212,7 @@ scopes. (The sealed box's AAD names its purpose since 06.12.2026, docs/logins.md
 ## Build and try it
 
 ```bash
+./scripts/mesh-android.sh                      # the Taskdesk network's .aar (Go of mesh/go.mod; installs the pinned NDK)
 cd android
 ./gradlew assembleDebug testDebugUnitTest      # needs JDK 17 and the Android SDK (ANDROID_HOME or local.properties)
 adb install app/build/outputs/apk/debug/app-debug.apk
@@ -209,6 +222,35 @@ Or take the `taskdesk-android-debug` artifact of the "Android" workflow run of a
 ⇧I in Taskdesk and scan the QR code on the app's pairing screen (Tailscale on the phone). With
 push: set the four `taskdesk.fcm.*` values (android/gradle.properties says where) and the server's
 `TASKDESK_SECRET_FCM_KEY`.
+
+## The Taskdesk network (no Tailscale on the phone)
+
+A server that runs its own network (docs/mesh.md) pairs the phone with the code of Settings › Taskdesk network › Add a
+phone: `taskdesk://join?control=…&target=<name>:5272&key=…&token=…`, scanned or pasted on the pairing screen (or opened
+as a link). The app then needs neither the Tailscale app nor a VPN.
+
+- The node is the Go package `mesh/mobile`, built by `scripts/mesh-android.sh` with gomobile (pinned in
+  `mesh/go.mod` as a `tool`) and the pinned NDK into `android/app/build/mesh/taskdesk-net.aar` (not in git; the
+  Android workflows build it before Gradle; arm64, arm and x86_64). Userspace: no `VpnService`, it carries only the
+  app's own requests. Two Android specifics in `mesh/mobile`: `tailscale.com/feature/androidbin` (Android denies apps
+  the netlink socket Go's `net.Interfaces` needs; without it `tsnet.Up` fails with "netlinkrib: permission denied"),
+  and the build tag `ts_omit_logtail` (tsnet's log uploader wants a log folder Android does not have and panics;
+  `meshclient` switches uploads to Tailscale's log service off on every platform anyway).
+- `Pairing.parseJoin` takes the code (https control URL only, a plain host name and port as the target, the token
+  as for `taskdesk://pair`). The control URL and target go into the preferences, the token into the Keystore file as
+  before; the join key is used for the first start only and never stored. Pairing counts only once the node is up
+  and `/api/me` answers; a code that failed is not tried again by the scanner (codes work once, for 30 minutes).
+- `MeshNode.kt`: one state folder per server (hash of the control URL) in the no-backup files; the node starts when
+  the app comes to the front and stops in the background (`ProcessLifecycleOwner` in `TaskdeskApp`). A call from the
+  background (a notification's action, the push token) starts it and it stops again after 30 s without a call.
+  Unpair (or pairing another server) stops it and deletes its keys; the device stays listed in Settings › Taskdesk
+  network on the server until the person removes it there (the phone listener does not allow `/api/mesh`).
+- `Api` sends every call, `/media` and the live view's WebSocket to the node's proxy `http://127.0.0.1:<port>` with
+  `X-Taskdesk-Net: <secret>` next to the bearer token (`base()`, `authorized()`); the proxy forwards to the phone
+  listener on the server, which checks the token as always. The network security config names 127.0.0.1 for
+  cleartext (the base config still allows the tailnet's IPs, which cannot be listed).
+- Tests: `PairingTest` (join codes), `MeshNodeTest` (a fake node: start once, no key on later starts, another server,
+  forget, only a loopback answer, host names).
 
 ## Decisions taken in phase 5 (live view)
 
@@ -290,7 +332,7 @@ push: set the four `taskdesk.fcm.*` values (android/gradle.properties says where
   app. The live view, tasks and messages go only to the person's own server, which the developer never sees.
 - Content rating (IARC): category "All other app types", "the app features or promotes online content", no other
   descriptors: Everyone / PEGI 3 / USK 0. The live view is covered by the online content answer.
-- Privacy policy: `https://linedesk.github.io/taskdesk/privacy` (also linked in the app, `ui/Privacy.kt`).
+- Privacy policy: `https://taskdesk.dev/privacy` (also linked in the app, `ui/Privacy.kt`).
 - Sign-in for the review: App content › App access points the reviewers to "Try the demo".
 
 Files: `Pairing.kt` (link, tailnet check, Keystore token), `api/` (models, client), `ViewRule.kt` (the list rule),

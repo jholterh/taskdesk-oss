@@ -28,6 +28,7 @@ enum TodoRules {
         let cal = Calendar.current
         let days = cal.dateComponents([.day], from: cal.startOfDay(for: now), to: cal.startOfDay(for: d)).day ?? 0
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX") // English day and month names, like the web and Android (TodoRules.kt)
         f.dateFormat = "HH:mm"
         let time = hasTime(due) ? " \(f.string(from: d))" : ""
         let overdue = hasTime(due) ? d < now : days < 0
@@ -270,7 +271,7 @@ struct TodoEditor: View {
                         if withTime { DatePicker("Time", selection: $date, displayedComponents: .hourAndMinute) }
                     }
                 } footer: {
-                    if hasDue { Text(withTime ? "Due at this time." : "Due that day at 9:00.") }
+                    if hasDue { HelpText(withTime ? "Due at this time." : "Due that day at 9:00.") }
                 }
                 if hasDue {
                     Section {
@@ -285,7 +286,7 @@ struct TodoEditor: View {
                                 }
                             }
                         }
-                    } header: { Text("Remind me") } footer: { Text("A notification at the due time, and at each step you pick.") }
+                    } header: { Text("Remind me") } footer: { HelpText("A notification at the due time, and at each step you pick.") }
                 }
                 if let e = entry {
                     Section {
@@ -310,9 +311,9 @@ struct TodoEditor: View {
                     } footer: {
                         VStack(alignment: .leading, spacing: 4) {
                             if store.agentTask(of: e) == nil && openTask != nil {
-                                Text(e.own == nil ? "A new task does this to-do and ticks it when done." : "A new task does this to-do and ticks it when done; the notes go along.")
+                                HelpText(e.own == nil ? "A new task does this to-do and ticks it when done." : "A new task does this to-do and ticks it when done; the notes go along.")
                             }
-                            if e.own == nil, let t = e.task { Text("From the done card of “\(t.title)”.") }
+                            if e.own == nil, let t = e.task { HelpText("From the done card of “\(t.title)”.") }
                         }
                     }
                 }

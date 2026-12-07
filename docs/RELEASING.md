@@ -1,6 +1,6 @@
 # Versions, releases and the public repository
 
-Taskdesk is developed here, in the public repository (`linedesk/taskdesk`): every change of the maintainers and of contributors is a pull request on this repository, and every commit is public the moment it is pushed. Until December 2026 the maintainers worked in a private repository and exported to this one; that repository is archived and read only (`linedesk/taskdesk-archive`). This repository was called `taskdesk-oss` until then; GitHub sends the old name here. A release (a version tag) needs the owner's OK.
+Taskdesk is developed here, in the public repository (`taskdeskdev/taskdesk`): every change of the maintainers and of contributors is a pull request on this repository, and every commit is public the moment it is pushed. Until December 2026 the maintainers worked in a private repository and exported to this one; that repository is archived and read only (`taskdeskdev/taskdesk-archive`). This repository was called `taskdesk-oss` until then; GitHub sends the old name here. A release (a version tag) needs the owner's OK.
 
 ## Versions
 
@@ -71,7 +71,7 @@ leaked, and say so in the release notes.
 4. Microsoft Entra ID › App registrations › New (e.g. `taskdesk-desktop-release`), then its Certificates & secrets ›
    Federated credentials › GitHub Actions: organization and repository of this repo, entity type Environment,
    environment `desktop-release`. No client secret. The subject names the repository by its current name
-   (`repo:linedesk/taskdesk:environment:desktop-release`): after a rename add a credential for the new name.
+   (`repo:taskdeskdev/taskdesk:environment:desktop-release`): after a rename add a credential for the new name.
 5. On the certificate profile (Access control): role "Artifact Signing Certificate Profile Signer" for that app.
 6. GitHub › Settings › Environments › `desktop-release` › variables (not secrets; none of them is a key):
    `AZURE_CLIENT_ID` (the app's Application ID), `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `AZURE_SIGNING_ENDPOINT`,
@@ -114,7 +114,7 @@ Secrets the workflows need live in the environment `testflight` (deployments fro
 
 Baileys is an unofficial WhatsApp client. Using it breaks WhatsApp's terms and a linked number can be banned; [security-model.md](security-model.md) tells users so. The Geist fonts are under the SIL Open Font License (OFL-1.1), which allows bundling them.
 
-## Before the first public release
+## Public release checklist
 
 1. The tree is clean (the scans above), including a review of `kit/` for people's names, company material and hosts.
 2. README, SETUP.md and CONTRIBUTING.md work for a stranger: a fresh clone on a Mac without the maintainers' setup installs and runs, and installs on the `stable` channel.

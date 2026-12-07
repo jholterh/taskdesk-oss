@@ -2,7 +2,8 @@
 // or "Approve for later" while the Mac is away), the person's Mac state, and ⇧D: pair the Mac, the log of what ran.
 // An agent's run_on_mac asks on a card (Run on my computer / Always run on my computer / Don't run) unless the person switched on
 // "Run on my computer without asking" here (or with "Always run on my computer" on a card).
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { record } from "./undo.ts";
 import { api, type Command, type ChatEvent, type MacGuardState, type MacPage, type SiteLoginsPage, type UseMac } from "./api.ts";
 import { ago } from "./md.tsx";
 import { I } from "./icons.tsx";
@@ -298,11 +299,21 @@ function MacGuard({ guard, online }: { guard: MacGuardState | null; online: bool
   );
 }
 
+/** ⌘K "What ran on my computer": the dialog opens with the log unfolded. */
+let logWish = false;
+export const openMacLog = () => void (logWish = true);
+
 /** ⇧D: the Mac channel. */
 export function MacDialog({ onClose }: { onClose: () => void }) {
   const mac = useMac();
   const [error, setError] = useState("");
   const [allLog, setAllLog] = useState(false);
+  // "What ran" starts folded: the log is long and only sometimes needed. W opens and closes it.
+  const [logOpen, setLogOpen] = useState(() => {
+    const w = logWish;
+    logWish = false;
+    return w;
+  });
   // Instant: a click shows its result at once (this overlay); the call and the refresh run in the background.
   // A failure drops the overlay (the old state shows again) and shows the error.
   type Over = { auto?: boolean; pendingGone?: string; unpaired?: string };
@@ -353,6 +364,7 @@ export function MacDialog({ onClose }: { onClose: () => void }) {
       if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement | null)?.closest("input, textarea")) return;
       const k = e.key.toLowerCase();
       if (k === "a") setAuto(!auto.on);
+      else if (k === "w") setLogOpen((o) => !o);
       else return;
       e.preventDefault();
     };
@@ -431,9 +443,16 @@ export function MacDialog({ onClose }: { onClose: () => void }) {
             </div>
 
             <div className="mgroup mac-log">
-              <div className="mgroup-head">What ran</div>
-              {s.log.length === 0 && <div className="mrow muted">Nothing yet.</div>}
-              {(allLog ? s.log : s.log.slice(0, 15)).map((e, i) => (
+              <button type="button" className={`mgroup-head mac-log-head${logOpen ? " open" : ""}`} aria-expanded={logOpen} onClick={() => setLogOpen((o) => !o)} data-tip={`${logOpen ? "Hide" : "Show"} the commands that ran on your ${cw} · W`}>
+                <span className="chev">
+                  <I.chevron />
+                </span>
+                What ran{s.log.length ? ` (${s.log.length})` : ""}
+                <span className="mrow-fill" />
+                <kbd>W</kbd>
+              </button>
+              {logOpen && s.log.length === 0 && <div className="mrow muted">Nothing yet.</div>}
+              {(!logOpen ? [] : allLog ? s.log : s.log.slice(0, 15)).map((e, i) => (
                 <div className="mrow" key={e.at + ":" + i} data-tip={`${e.mac ? `${e.mac} · ` : ""}${e.taskTitle ? `${e.taskTitle} · ` : ""}approved by ${e.approvedBy} · ${Math.round(e.ms / 100) / 10} s${e.secret ? " · output not kept" : ""}`}>
                   <div className="mrow-main">
                     <span className={`team-state ${e.exitCode === 0 ? "ok" : "bad"}`} />
@@ -445,7 +464,7 @@ export function MacDialog({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
               ))}
-              {!allLog && s.log.length > 15 && (
+              {logOpen && !allLog && s.log.length > 15 && (
                 <button type="button" className="mrow team-more" onClick={() => setAllLog(true)}>
                   Show all {s.log.length}
                 </button>
@@ -508,7 +527,15 @@ function UseMacRow({ cw }: { cw: string }) {
   useEffect(() => {
     void api.settings().then((v) => setMode(v.useMac ?? "off")).catch(() => setMode("off"));
   }, []);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   const pick = useCallback((m: UseMac) => {
+    const was = modeRef.current;
+    if (was && was !== m)
+      record(`Use my computer: ${m}`, () => {
+        setMode(was);
+        return api.saveSettings({ useMac: was });
+      });
     setMode(m);
     void api.saveSettings({ useMac: m }).catch(() => {});
   }, []);

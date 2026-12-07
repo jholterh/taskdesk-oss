@@ -109,6 +109,9 @@ class MainActivity : ComponentActivity() {
                 var liveUrl by rememberSaveable { mutableStateOf<String?>(null) }
                 val todos by store.todos.collectAsState()
                 val handingTodo by store.handingTodo.collectAsState()
+                val issues by store.issues.collectAsState()
+                val issueView by store.issueView.collectAsState()
+                val startingAgent by store.startingAgent.collectAsState()
                 val bots by store.bots.collectAsState()
                 val accounts by store.accounts.collectAsState()
                 val providers by store.providers.collectAsState()
@@ -138,6 +141,8 @@ class MainActivity : ComponentActivity() {
                     else window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
                 }
                 var newTask by rememberSaveable { mutableStateOf(false) }
+                // A page of a task's preview, open full screen over the chat.
+                var preview by remember { mutableStateOf<dev.taskdesk.mobile.api.TaskItem.PreviewRef?>(null) }
                 var usageReport by rememberSaveable { mutableStateOf(false) }
                 // Something shared from another app starts a new task with it.
                 LaunchedEffect(shared) { if (shared != null && pairing != null) { store.loadNewTask(); newTask = true } }
@@ -147,7 +152,12 @@ class MainActivity : ComponentActivity() {
                 CompositionLocalProvider(LocalMedia provides media) {
                 Box(Modifier.fillMaxSize()) {
                     when {
-                        pairing == null -> PairScreen(onPair = store::pair, onDemo = store::tryDemo)
+                        pairing == null -> {
+                            val joining by store.joining.collectAsState()
+                            val joinError by store.joinError.collectAsState()
+                            PairScreen(onPair = store::pair, onDemo = store::tryDemo, joining = joining, joinError = joinError)
+                        }
+                        preview != null && pairing != null -> dev.taskdesk.mobile.ui.PreviewScreen(preview!!, pairing!!.baseUrl, pairing!!.isDemo, pairing!!.mesh != null) { preview = null }
                         liveUrl != null -> dev.taskdesk.mobile.ui.LiveBrowserScreen(Api(pairing!!), pairing!!.isDemo, liveUrl!!.ifEmpty { null }) { liveUrl = null }
                         bugSheet != null -> {
                             BackHandler { store.closeBugReport() }
@@ -191,6 +201,7 @@ class MainActivity : ComponentActivity() {
                                 tasks.firstOrNull { it.id == id }, events, sending, error,
                                 cards = cardActions(id) { u -> liveUrl = u.orEmpty() },
                                 openBrowser = if (hasBrowser) ({ liveUrl = "" }) else null,
+                                openPreview = { pv -> preview = pv },
                                 actions = TaskActions(
                                     later = { store.remind(id, it) },
                                     archive = { store.archive(id) },
@@ -201,6 +212,7 @@ class MainActivity : ComponentActivity() {
                                     model = { prov, m -> store.setModel(id, prov, m) },
                                     loadModels = store::loadModels,
                                     reportBug = { store.askBugReport(id) },
+                                    startNow = { store.startNow(id) },
                                 ),
                                 reply = ReplyActions(
                                     send = { text, askId, files, voice, failed -> store.reply(text, askId, files, voice, failed) },
@@ -225,7 +237,9 @@ class MainActivity : ComponentActivity() {
                                     val needs = TeamRule.needsMe(tasks, Viewer.of(me)).size
                                     NavigationBarItem(selected = tab == Store.Tab.TASKS, onClick = { store.setTab(Store.Tab.TASKS) },
                                         icon = { BadgedBox(badge = { if (needs > 0) Badge { Text("$needs") } }) { Icon(Icons.AutoMirrored.Filled.List, null) } }, label = { Text("Tasks") })
-                                    NavigationBarItem(selected = tab == Store.Tab.TODOS, onClick = { store.setTab(Store.Tab.TODOS) },
+                                    // To-dos: the board (IssuesScreen) when this Taskdesk has it for the phone (GET /api/issues answers), else the plain list.
+                                    val todosTab = if (issues != null) Store.Tab.ISSUES else Store.Tab.TODOS
+                                    NavigationBarItem(selected = tab == Store.Tab.TODOS || tab == Store.Tab.ISSUES, onClick = { store.setTab(todosTab) },
                                         icon = { Icon(Icons.Filled.CheckCircle, null) }, label = { Text("To-dos") })
                                     if (hasBrowser) NavigationBarItem(selected = tab == Store.Tab.BROWSER, onClick = { store.setTab(Store.Tab.BROWSER) },
                                         icon = { Icon(dev.taskdesk.mobile.ui.Glyphs.Globe, null) }, label = { Text("Browser") })
@@ -235,7 +249,7 @@ class MainActivity : ComponentActivity() {
                             },
                         ) { pad ->
                             Box(Modifier.padding(bottom = pad.calculateBottomPadding()).consumeWindowInsets(androidx.compose.foundation.layout.PaddingValues(bottom = pad.calculateBottomPadding()))) {
-                                when (tab) {
+                                when (if (tab == Store.Tab.TODOS && issues != null) Store.Tab.ISSUES else tab) {
                                     Store.Tab.TASKS -> TaskListScreen(
                                         tasks, loaded, error, segment, store::setSegment, onOpen = store::open,
                                         onNew = { store.loadNewTask(); newTask = true },
@@ -245,7 +259,7 @@ class MainActivity : ComponentActivity() {
                                     Store.Tab.TODOS -> TodosScreen(
                                         TodoRules.entries(todos.todos, tasks, me?.person), todos.groups, offline, error,
                                         TodoActions(
-                                            save = { tid, text, notes, group, due -> if (tid == null) store.addTodo(text, notes, group, due) else store.editTodo(tid, text, notes, group, due) },
+                                            save = { tid, text, notes, group, due, remind -> if (tid == null) store.addTodo(text, notes, group, due, remind) else store.editTodo(tid, text, notes, group, due, remind) },
                                             tick = { e -> if (e.ownId != null) store.setTodoDone(e.ownId, true) else if (e.taskId != null && e.index != null) store.action(e.taskId, "todo", mapOf("index" to e.index, "done" to true)) },
                                             delete = store::deleteTodo,
                                             openTask = { tid -> store.setTab(Store.Tab.TASKS); store.open(tid) },
@@ -254,6 +268,20 @@ class MainActivity : ComponentActivity() {
                                         agentStatus = { id -> tasks.firstOrNull { it.id == id }?.status },
                                         handing = handingTodo,
                                     )
+                                    Store.Tab.ISSUES -> issues?.let { list ->
+                                        dev.taskdesk.mobile.ui.IssuesScreen(
+                                            list, tasks, issueView, offline, startingAgent,
+                                            dev.taskdesk.mobile.ui.IssueActions(
+                                                view = store::setIssueView,
+                                                edit = { i, f -> store.editIssue(i, f) },
+                                                done = store::issueDone,
+                                                add = store::addIssue,
+                                                startAgent = { i -> store.startAgent(i) },
+                                                openTask = { tid -> store.setTab(Store.Tab.TASKS); store.open(tid) },
+                                                refresh = store::loadIssues,
+                                            ),
+                                        )
+                                    }
                                     // The live view holds a connection to the server browser only while its tab is open.
                                     Store.Tab.BROWSER -> dev.taskdesk.mobile.ui.LiveBrowserScreen(Api(pairing!!), pairing!!.isDemo, null) { store.setTab(Store.Tab.TASKS) }
                                     Store.Tab.SETTINGS -> SettingsScreen(
@@ -345,6 +373,10 @@ class MainActivity : ComponentActivity() {
             val ok = store.pair(data)
             Toast.makeText(this, if (ok) "Paired." else "Not a pairing link of a Taskdesk on your tailnet.", Toast.LENGTH_LONG).show()
         }
+        // A Taskdesk network join code (Settings › Taskdesk network › Add a phone): the pairing screen shows the progress.
+        if (data != null && data.startsWith("taskdesk://join")) {
+            if (!store.pair(data)) Toast.makeText(this, "Not a Taskdesk network join code.", Toast.LENGTH_LONG).show()
+        }
         intent?.getStringExtra(EXTRA_TASK)?.let { store.open(it) }
         // A protected request's notification (push.ts `open: vault|mac`, `grant`): its page, the request in front.
         when (intent?.getStringExtra(EXTRA_OPEN)) {
@@ -353,6 +385,8 @@ class MainActivity : ComponentActivity() {
                 store.vault.refresh()
                 intent.getStringExtra(EXTRA_GRANT)?.let { g -> store.vault.showGrant(g) }
             }
+            // A to-do reminder (push.ts `notifyTodo`, `open: todos`): the to-do list (Issues on a server that has them).
+            "todos" -> store.openTodos()
         }
     }
 

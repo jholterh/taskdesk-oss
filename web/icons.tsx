@@ -24,6 +24,14 @@ export const I = {
       <path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" />
     </Svg>
   ),
+  // An image in a reply's quote (Chat.tsx QuoteBlock).
+  image: ({ size = 14 }: { size?: number } = {}) => (
+    <Svg size={size}>
+      <rect x="3" y="3" width="18" height="18" rx="2.5" />
+      <circle cx="9" cy="9" r="2" />
+      <path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21" />
+    </Svg>
+  ),
   refresh: () => (
     <Svg size={14}>
       <path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" />
@@ -105,6 +113,13 @@ export const I = {
     <Svg size={13}>
       <rect x="3" y="4" width="18" height="5" rx="1" />
       <path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M12 18v-6M9.5 14.5L12 12l2.5 2.5" />
+    </Svg>
+  ),
+  // The preview's element picker: a mouse pointer on a dashed box (like the Claude desktop app's).
+  pick: () => (
+    <Svg>
+      <path d="M9 3H5a2 2 0 0 0-2 2v4M3 13v2M13 3h2M19 3a2 2 0 0 1 2 2v2M3 19a2 2 0 0 0 2 2h4"/>
+      <path d="M12 12l3.6 9 1.4-3.9 3.9-1.4z" />
     </Svg>
   ),
   artifact: () => (
@@ -226,6 +241,11 @@ export const I = {
   chevron: () => (
     <Svg size={14}>
       <path d="m9 6 6 6-6 6" />
+    </Svg>
+  ),
+  chevronDown: () => (
+    <Svg size={14}>
+      <path d="m6 9 6 6 6-6" />
     </Svg>
   ),
   check: () => (
@@ -378,7 +398,7 @@ export const I = {
 };
 
 /** Status mark for a task row: spinner (working), filled dot (needs you), check (done), cross (error). */
-export function TaskMark({ busy, pending, status, view }: { busy: boolean; pending: string | null; status: string; view?: string }) {
+export function TaskMark({ busy, pending, status, view, loginExpired }: { busy: boolean; pending: string | null; status: string; view?: string; loginExpired?: boolean | null }) {
   if (busy) return <span className="spin" aria-label="Working" />;
   if (status === 'archived' && view !== 'workflows') return <span className="mark ring" aria-label="Archived" />;
   if (view === 'reminders')
@@ -401,6 +421,6 @@ export function TaskMark({ busy, pending, status, view }: { busy: boolean; pendi
       </span>
     );
   if (pending === 'error') return <span className="mark bad" aria-label="Error" />;
-  if (pending === 'limit') return <span className="mark limit" aria-label="Usage limit" />;
+  if (pending === 'limit') return <span className="mark limit" aria-label={loginExpired ? 'Login expired' : 'Usage limit'} />;
   return <span className="mark needs" aria-label="Needs you" />;
 }

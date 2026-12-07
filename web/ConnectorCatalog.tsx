@@ -1,12 +1,17 @@
 // The common services with one Connect button each (web/connectorCatalog.ts), on the Connectors page (⇧L on a
 // shared server) and on Connectors per folder (⇧M on a Mac). The page decides what Connect does (`onConnect`): on a
-// server the kit adds it and the sign-in or the key field follows at once; on a Mac a short agent task does it.
+// shared server a sign-in runs right there in a small window, and a key, an own OAuth app or an account goes to a
+// Taskdesk task that does it for the person (`byAgent`); on a computer on its own a short task does every one.
+// How it went shows under the service's own row (`rowNote`), with "Let an agent do it" when it failed.
 import { useState, type RefObject } from "react";
 import { CATALOG, CATALOG_GROUPS, HOW_TEXT, connectedAs, logoOf, type CatalogEntry, type CatalogGroup } from "./connectorCatalog.ts";
 import { I } from "./icons.tsx";
+import { Select } from "./ui.tsx";
 
 /** A key the page asks for right after Connect (a connector that waits for its API key). */
 export type KeyAsk = { entry: string; key: string; help?: string };
+/** How a Connect went, right under its row (a line far above a long list looked like nothing happened). */
+export type RowNote = { entry: string; ok: boolean; text: string; agent?: () => void };
 
 /** The service's own logo on a white tile (dark marks stay visible in the dark theme); its first letter on its brand
  *  colour while the file is missing. */
@@ -25,7 +30,7 @@ function Logo({ e }: { e: CatalogEntry }) {
   );
 }
 
-const SHORT_HOW: Record<CatalogEntry["how"], string> = { login: "Sign-in", key: "API key", account: "Account", none: "No sign-in" };
+const SHORT_HOW: Record<CatalogEntry["how"], string> = { login: "Sign-in", key: "API key", app: "Own app", account: "Account", none: "No sign-in" };
 
 export function ConnectorCatalog({
   connected,
@@ -36,6 +41,7 @@ export function ConnectorCatalog({
   onKeyCancel,
   onSearchAll,
   searchRef,
+  rowNote,
 }: {
   connected: string[];
   busy: string | null;
@@ -46,6 +52,7 @@ export function ConnectorCatalog({
   /** Search every connector (the kit's search), or add a pasted URL: the page's own search; without it the box only filters. */
   onSearchAll?: (q: string) => void;
   searchRef?: RefObject<HTMLInputElement | null>;
+  rowNote?: RowNote | null;
 }) {
   const [q, setQ] = useState("");
   const [group, setGroup] = useState<"all" | "popular" | CatalogGroup>("all");
@@ -66,7 +73,7 @@ export function ConnectorCatalog({
       );
     return (
       <button type="button" className="btn sm primary cc-connect" disabled={!!busy} onClick={() => onConnect(e)} data-tip={HOW_TEXT[e.how]}>
-        {busy === e.id ? "Connecting…" : "Connect"}
+        {busy === e.id ? (e.how === "login" ? "Signing in…" : "Connecting…") : "Connect"}
       </button>
     );
   };
@@ -111,6 +118,16 @@ export function ConnectorCatalog({
         {button(e)}
       </div>
       {keyRow(e)}
+      {rowNote?.entry === e.id && (
+        <div className={`cc-note ${rowNote.ok ? "ok" : "bad"}`} role="status">
+          <span>{rowNote.text}</span>
+          {rowNote.agent && (
+            <button type="button" className="btn sm" onClick={rowNote.agent} data-tip="A Taskdesk task connects it for you">
+              Let an agent do it
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
   // One list: grouped while nothing narrows it, else one block of results.
@@ -141,15 +158,18 @@ export function ConnectorCatalog({
             spellCheck={false}
           />
         </label>
-        <select className="plain cc-group-pick" value={group} onChange={(e) => setGroup(e.target.value as typeof group)} aria-label="Group" data-tip="Show one group">
-          <option value="all">All groups</option>
-          <option value="popular">Popular</option>
-          {CATALOG_GROUPS.map((g) => (
-            <option key={g.id} value={g.id}>
-              {g.title} ({CATALOG.filter((e) => e.group === g.id).length})
-            </option>
-          ))}
-        </select>
+        <Select
+          className="cc-group-pick"
+          value={group}
+          onChange={(v) => setGroup(v as typeof group)}
+          ariaLabel="Group"
+          tip="Show one group"
+          options={[
+            { value: "all", label: "All groups" },
+            { value: "popular", label: "Popular" },
+            ...CATALOG_GROUPS.map((g) => ({ value: g.id, label: `${g.title} (${CATALOG.filter((e) => e.group === g.id).length})`, short: g.title })),
+          ]}
+        />
       </div>
       {mine.length > 0 && !query && group === "all" && (
         <div className="cc-mine" aria-label="Connected">

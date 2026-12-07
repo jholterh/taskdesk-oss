@@ -54,6 +54,20 @@ test('the hello says the platform; only Linux offers task sessions (spawn)', () 
   assert.ok(w.memTotalMb > 0 && w.cpus > 0);
   assert.deepEqual(a.helloOf({ platform: 'linux', agent: 'x' }).caps, ['spawn', 'resume']);
   assert.ok(!a.helloOf({ platform: 'linux' }).caps.includes('guard'), 'no Mac guard here');
+  // With Cua Driver here: `cua` (Windows: still no general spawn).
+  assert.deepEqual(a.helloOf({ platform: 'windows', agent: 'x', cua: true }).caps, ['resume', 'cua']);
+  assert.deepEqual(a.helloOf({ platform: 'linux', agent: 'x', cua: true }).caps, ['spawn', 'resume', 'cua']);
+});
+
+test('Windows starts one process for the server: Cua Driver\'s MCP server, by its full path, nothing else', () => {
+  const exe = 'C:\\Users\\alice\\AppData\\Local\\Programs\\Cua\\cua-driver\\bin\\cua-driver.exe';
+  assert.deepEqual(a.toolSpawn({ argv: ['cua-driver', 'mcp'] }, exe), { bin: exe, args: ['mcp'] });
+  assert.equal(a.toolSpawn({ argv: ['cua-driver', 'mcp'] }, null), null, 'not installed');
+  assert.equal(a.toolSpawn({ argv: ['cua-driver', 'mcp', '--socket', 'x'] }, exe), null);
+  assert.equal(a.toolSpawn({ argv: ['cua-driver', 'serve'] }, exe), null);
+  assert.equal(a.toolSpawn({ argv: ['claude', '-p'] }, exe), null);
+  assert.equal(a.toolSpawn({ argv: ['cua-driver', 'mcp'], script: 'calc.exe' }, exe), null);
+  assert.equal(a.toolSpawn({ script: 'cua-driver mcp' }, exe), null);
 });
 
 test('file actions only; the kit\'s actions need the Mac', () => {
@@ -70,6 +84,8 @@ test('the agent runs only in the desktop app outside macOS, with a server', () =
   assert.equal(a.shouldRun({ platform: 'win32', url: 'https://box.tailxxxx.ts.net', env: { TASKDESK_SMOKE: '1' } }), false);
   assert.equal(a.shouldRun({ platform: 'win32', url: 'https://box.tailxxxx.ts.net', env: { TASKDESK_COMPUTER_CHANNEL: 'off' } }), false);
   assert.equal(a.shouldRun({ platform: 'linux', url: 'http://127.0.0.1:5271', env: { TASKDESK_COMPUTER_CHANNEL: 'on' } }), true, 'a local test instance');
+  assert.equal(a.shouldRun({ platform: 'linux', url: 'http://127.0.0.1:31000', env: {}, mesh: true }), true, 'a server on the Taskdesk network');
+  assert.equal(a.shouldRun({ platform: 'darwin', url: 'http://127.0.0.1:31000', env: {}, mesh: true }), false, 'the Mac: its service');
 });
 
 test('the local question names the task and the exact command', () => {
@@ -78,6 +94,7 @@ test('the local question names the task and the exact command', () => {
   assert.match(t.detail, /Task: Fix the printer/);
   assert.match(t.detail, /Get-Printer/);
   assert.match(a.confirmText({ task: { id: 't1' }, command: 'claude -p', kind: 'spawn' }).message, /agent session/);
+  assert.match(a.confirmText({ task: { id: 'mcp' }, command: 'cua-driver mcp', kind: 'spawn' }).message, /use the apps on this computer in the background \(Cua Driver\)/);
 });
 
 // ------------------------------------------------------------------------------------------------------------------
@@ -229,6 +246,36 @@ test('Linux: a spawn refused here ends at once with why', { skip: WIN || process
   assert.match(sent[0].error, /did not allow/);
 });
 
+test('Windows: the server starts Cua Driver\'s MCP server (stdin, stdout, exit), and nothing else', async () => {
+  // The "driver": node running a script named `mcp` in the home folder, so the same test runs on Linux and Windows.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'td-cua-'));
+  fs.writeFileSync(path.join(home, 'mcp'), "process.stdout.write('ready ' + process.env.CUA_DRIVER_RS_TELEMETRY_ENABLED + '\\n'); process.stdin.on('data', (d) => process.stdout.write('got ' + d)); process.stdin.on('end', () => process.exit(3));");
+  const sent = [];
+  let cua = null;
+  const agent = a.createAgent({ server: 'http://127.0.0.1:1', platform: 'windows', home, confirm: async () => true, cua: () => cua });
+  agent._onProc('c0', { t: 'spawn', argv: ['cua-driver', 'mcp'], task: { id: 'mcp' } }, (m) => sent.push(m));
+  await until(() => sent.some((m) => m.t === 'exit'));
+  assert.match(sent[0].error, /runs commands only/, 'not installed: refused');
+  sent.length = 0;
+  cua = process.execPath;
+  agent._onProc('c1', { t: 'spawn', argv: ['cua-driver', 'mcp'], task: { id: 'mcp' }, auto: true }, (m) => sent.push(m));
+  await until(() => sent.some((m) => m.t === 'out'));
+  agent._onProc('c1', { t: 'stdin', d: Buffer.from('hello\n').toString('base64') }, (m) => sent.push(m));
+  agent._onProc('c1', { t: 'stdin-end' }, (m) => sent.push(m));
+  await until(() => sent.some((m) => m.t === 'exit'));
+  const out = Buffer.concat(sent.filter((m) => m.t === 'out').map((m) => Buffer.from(m.d, 'base64'))).toString();
+  assert.match(out, /ready 0/, 'no telemetry');
+  assert.match(out, /got hello/);
+  assert.equal(sent.find((m) => m.t === 'exit').code, 3);
+  for (const m of [{ argv: ['cua-driver', 'mcp', '--x'] }, { argv: ['powershell.exe'] }, { argv: [], script: 'whoami' }]) {
+    const got = [];
+    agent._onProc(`x${got.length}${m.argv.length}`, { t: 'spawn', ...m, task: { id: 't' }, auto: true }, (r) => got.push(r));
+    await until(() => got.length > 0);
+    assert.match(got[0].error, /runs commands only/, JSON.stringify(m));
+  }
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
 async function until(fn, ms = 20_000) {
   const end = Date.now() + ms;
   while (!fn()) {
@@ -236,3 +283,17 @@ async function until(fn, ms = 20_000) {
     await new Promise((r) => setTimeout(r, 25));
   }
 }
+
+test('on the Taskdesk network the channel carries the proxy\'s secret', async () => {
+  const ch = await channel();
+  const agent = a.createAgent({ server: ch.url, host: 'test-pc', home: os.homedir(), headers: () => ({ 'X-Taskdesk-Net': 'the-secret' }) });
+  agent.start();
+  try {
+    await ch.next((m) => m.t === 'hello');
+    assert.equal(ch.headers()['x-taskdesk-net'], 'the-secret');
+    assert.equal(ch.headers()['x-taskdesk'], '1');
+  } finally {
+    agent.stop();
+    ch.close();
+  }
+});

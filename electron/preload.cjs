@@ -21,6 +21,11 @@ const ONLY_ON = {
   // Windows and Linux have no such per-app permissions.
   permissions: ['darwin'],
   askPermission: ['darwin'],
+  // Copy the claude.ai sign-in of a Chrome profile into the preview (chrome-session.cjs): it reads only macOS Chrome's
+  // profile folder and its Keychain key. Chrome on Windows binds its cookies to Chrome itself (app-bound encryption),
+  // so the copy cannot work there; Linux Chrome keeps its key elsewhere (the desktop's keyring), not read yet.
+  chromeProfiles: ['darwin'],
+  useChromeSignIn: ['darwin'],
 };
 
 const calls = {
@@ -36,13 +41,14 @@ const calls = {
   // update job; Windows and the Linux AppImage update themselves from GitHub Releases (updater.cjs).
   updateNow: () => ipcRenderer.invoke('update:now'),
   ...updateProgress,
-  // Settings › Behavior "Chrome on the right at start".
-  chromeAtStart: () => ipcRenderer.invoke('chrome-at-start:get'),
-  setChromeAtStart: (on) => ipcRenderer.invoke('chrome-at-start:set', !!on),
+  // Settings › General › Server › Change server… (also File › Change Server…): the start page with the address field.
+  changeServer: () => ipcRenderer.invoke('server:change'),
   // A task newly needs the person: the window comes to the front (main.cjs 'window:front'); true when it did.
   bringToFront: () => ipcRenderer.invoke('window:front'),
   // A picture of this window for a bug report (main.cjs 'window:capture'): a JPEG data URL, or null.
   capture: () => ipcRenderer.invoke('window:capture'),
+  // The folder button: this computer's Open dialog for files and folders; [{path, dir}], [] when cancelled.
+  pickPaths: () => ipcRenderer.invoke('pick:paths'),
   // Approval cards: open the passkey page of another site in a small window, and close it after the approval.
   openApproval: (url) => ipcRenderer.invoke('approval:open', String(url)),
   closeApproval: (url) => ipcRenderer.invoke('approval:close', String(url)),

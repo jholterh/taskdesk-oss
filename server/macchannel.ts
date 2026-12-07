@@ -31,7 +31,9 @@ import { afterCardCommand } from './asks.ts';
 import { type MacAction, actionLabel } from './macactions.ts';
 import type { RelayRequest } from './passkey.ts';
 import { type GuardScope, scopeOf } from './macguardsig.ts';
+import { type CuaConnector, cuaConnector, spawnAllowed } from './computercua.ts';
 import { getSettings, saveSettings, userName } from './settings.ts';
+import { accountsForMac, loginForMac, macAccountReport } from './accounts.ts';
 
 const FILE = path.join(DATA_DIR, 'mac.json');
 const LOG = path.join(DATA_DIR, 'mac-log.jsonl');
@@ -434,6 +436,12 @@ export function macGuardShown(person: string | null, macId?: string | null): (La
   return last ? { ...last, live: false } : null;
 }
 /** Saves the ready Mac's guard when it changed (hello, a guard answer). */
+/** The guard ids (`mac`) of the person's paired Macs, as they last said them: a request for any other Mac can never
+ *  be answered (the Mac was removed). Only for closing such requests, never to allow anything. */
+export function pairedGuardMacs(person: string | null): Set<string> {
+  const key = keyOf(person);
+  return new Set(Object.entries(load().lastGuard ?? {}).filter(([k]) => k === key || k.startsWith(`${key}:`)).map(([, g]) => g.mac));
+}
 function rememberGuard(key: string, conn: Conn) {
   const g = conn.ready ? conn.info.guard : undefined;
   if (!g) return;
@@ -542,6 +550,8 @@ function attach(ws: WebSocket, person: string | null, node: MacNode) {
   const key = keyOf(person);
   const jk = jobKey(key, node.id);
   const conn: Conn = { ws, person, node, host: node.name, version: '', agent: null, ready: false, procs: new Map(), since: Date.now(), info: { caps: [], home: null } };
+  /** Claude accounts this connection was given for private sessions (claude-login): only reports about these count. */
+  const given = new Set<string>();
   const send = (m: unknown) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(m));
   // Heartbeat: a Mac that went to sleep or lost its network leaves this socket open with nobody behind it (no close
   // ever comes). The Mac pings every 30 s (macagent.ts) and sends stats every minute; nothing from it for SILENT_MS
@@ -623,6 +633,36 @@ function attach(ws: WebSocket, person: string | null, node: MacNode) {
         console.log(`[mac] ${node.name} asks to be paired${person ? ` (${person})` : ''}`);
         changed(person);
       }
+      return;
+    }
+    // Private sessions on this Mac (privatelogin.ts) run on the person's Claude accounts of this server: one login per
+    // turn, picked like for their tasks here. A limit or a problem comes back and keeps that account out of this
+    // person's private picks; only accounts given to this connection count (`given`), and nothing else changes.
+    if (m.t === 'claude-login' && typeof m.id === 'string' && conn.ready) {
+      const id = m.id;
+      void loginForMac(conn.person)
+        .catch(() => null)
+        .then((l) => {
+          if (l) given.add(l.account);
+          send({ t: 'answer', id, ...(l ?? {}) });
+        });
+      return;
+    }
+    if (m.t === 'claude-accounts' && typeof m.id === 'string' && conn.ready) {
+      let accounts: ReturnType<typeof accountsForMac> = [];
+      try {
+        accounts = accountsForMac(conn.person);
+      } catch {
+        // an unreadable registry: the private window shows none
+      }
+      send({ t: 'answer', id: m.id, accounts });
+      return;
+    }
+    if (m.t === 'claude-account' && conn.ready) {
+      const r = m as { account?: unknown; resetsAt?: unknown; kind?: unknown };
+      if (typeof r.account !== 'string' || !given.has(r.account)) return;
+      if (r.kind === 'limit') macAccountReport(conn.person, r.account, { limit: { resetsAt: typeof r.resetsAt === 'number' ? r.resetsAt : null } });
+      else if (r.kind === 'problem') macAccountReport(conn.person, r.account, { problem: true });
       return;
     }
     if (m.t === 'guard-local' && conn.ready) {
@@ -1317,6 +1357,18 @@ export const liveComputerPlatform = (person: string | null, macId?: string | nul
   return c?.ready ? (c.node.platform ?? 'mac') : null;
 };
 export const macCanSpawn = (person: string | null, macId?: string | null) => canSpawn(connFor(person, macId, false));
+/** The Cua Driver connector `person`'s tasks get on their default computer (computercua.ts), or null. */
+export function computerCua(person: string | null): CuaConnector | null {
+  const c = connFor(person, null, false);
+  const online = !!c?.ready;
+  return cuaConnector({
+    platform: online ? (c!.node.platform ?? 'mac') : computerPlatform(person),
+    present: canSpawn(c) || hasPairedMac(person) || (online && spawnAllowed(c!.info.caps, { argv: ['cua-driver', 'mcp'] })),
+    online,
+    caps: online ? c!.info.caps : [],
+    auto: macAuto(person).on,
+  });
+}
 /** Ready, and it runs processes for the server (a Mac, a Linux desktop; a Windows PC runs commands only). */
 const canSpawn = (c: Conn | undefined): boolean => !!c?.ready && c.info.caps.includes('spawn');
 /** What a computer that asks on its own screen (the desktop app on Windows, Linux) needs to know: the task, and
@@ -1410,7 +1462,8 @@ export type MacSpawn = {
 export function spawnOnMac(person: string | null, o: MacSpawn): MacProc {
   const conn = o.mac ? connFor(person, o.mac, false) : connFor(person, null, false);
   const id = randomUUID();
-  if (!conn || !canSpawn(conn)) {
+  // A Windows PC starts only Cua Driver's MCP server (cap `cua`); a Mac or a Linux desktop anything (`spawn`).
+  if (!conn || !conn.ready || !spawnAllowed(conn.info.caps, o)) {
     const p = new MacProc(id, null);
     const why = conn?.ready ? 'This computer runs commands only (run_on_mac), not task sessions or tools.' : 'The computer is not connected.';
     // After the caller's listeners are on (like a child process that fails to start).

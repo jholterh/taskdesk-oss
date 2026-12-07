@@ -19,6 +19,7 @@ const SECTIONS: { id: SettingsId; label: string }[] = [
   { id: "phone", label: "Phone app" },
   { id: "network", label: "Taskdesk network" },
   { id: "whatsapp", label: "WhatsApp" },
+  { id: "telegram", label: "Telegram" },
   { id: "browser", label: "Server browser" },
 ];
 const SERVER: SearchCtx = { server: true, mp: true, electron: true };
@@ -68,7 +69,6 @@ test("rows of a section or a mode not shown here stay out", () => {
   const mac = settingsRows(SECTIONS.filter((s) => s.id !== "passwords"), { server: false, mp: false, electron: false });
   assert.ok(!mac.some((r) => r.section === "passwords"));
   assert.ok(!mac.some((r) => r.label === "Only my tasks"));
-  assert.ok(!mac.some((r) => r.label === "Taskdesk left, Chrome right"));
   assert.ok(mac.some((r) => r.label === "Keep the computer awake while tasks work"));
   assert.ok(!rows.some((r) => r.label === "Keep the computer awake while tasks work"));
 });

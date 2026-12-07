@@ -19,6 +19,7 @@ import SwiftUI
 
     func load(_ api: API?) async {
         guard let api else { return }
+        await PwShared.sendSaves(api)
         do {
             page = try JSONDecoder().decode(PwPage.self, from: await api.send("/api/vault/passwords", timeout: 15))
             error = nil
@@ -145,7 +146,7 @@ struct PasswordVaultsLink: View {
         Section {
             NavigationLink { PasswordVaultsView() } label: { Label("Passwords", systemImage: "key.horizontal") }
         } footer: {
-            Text("Your vaults in Taskdesk: open, change, and set how much agents may use them.")
+            HelpText("Your vaults in Taskdesk: open, change, and set how much agents may use them.")
         }
     }
 }
@@ -172,7 +173,7 @@ struct PasswordVaultsView: View {
                         }
                     }
                 } footer: {
-                    Text(s.unlocked ? "Open until you leave this page." : "To fill passwords in Safari and other apps: iOS Settings › General › AutoFill & Passwords › turn on Taskdesk.")
+                    HelpText(s.unlocked ? "Open until you leave this page." : "To fill passwords in Safari and other apps: iOS Settings › General › AutoFill & Passwords › turn on Taskdesk.")
                 }
                 Section {
                     if s.unlocked {
@@ -209,7 +210,7 @@ struct PwVaultView: View {
                     Picker(selection: Binding(get: { v.level }, set: { l in Task { await s.setLevel(store.api, vault: v, level: l) } })) {
                         ForEach(PwLevel.all, id: \.self) { l in Label(PwLevel.name(l), systemImage: PwLevel.icon(l)).tag(l) }
                     } label: { Text("Agents") }
-                } footer: { Text(PwLevel.detail(v.level) + (s.unlocked ? "" : " Making it less protected needs the vault open.")) }
+                } footer: { HelpText(PwLevel.detail(v.level) + (s.unlocked ? "" : " Making it less protected needs the vault open.")) }
                 let items = v.items.filter { !$0.archived && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.hosts.contains { $0.localizedCaseInsensitiveContains(query) }) }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
                 Section {
                     ForEach(items) { it in
@@ -303,6 +304,23 @@ struct PwItemEditor: View {
                     notes = s.value(vault, item, "notes") ?? ""
                 }
             }
+        }
+    }
+}
+
+extension PwShared {
+    /// The app's half of saving from other apps: tells the extension where to send a save itself (a Tailscale pairing
+    /// only; the Taskdesk network needs the app's node) and sends the saves that waited. Each time the app opens.
+    @MainActor static func sendSaves(_ api: API) async {
+        let p = api.pairing
+        setServer(p.mesh == nil && !p.isDemo ? p.baseURL.map { Server(base: $0.absoluteString, token: p.token) } : nil)
+        guard !pending().isEmpty, !p.isDemo else { return }
+        let sent = await flush { body in
+            do { _ = try await api.send("/api/vault/passwords/item", method: "POST", body: body, timeout: 15) }
+            catch APIError.offline(_), APIError.viewOnly, APIError.mesh(_) { throw PwSave.Offline() }
+        }
+        if sent > 0, let page = try? JSONDecoder().decode(PwPage.self, from: await api.send("/api/vault/passwords", timeout: 15)) {
+            save(page, keyBlob: LoginsKey.secureEnclaveBlob())
         }
     }
 }

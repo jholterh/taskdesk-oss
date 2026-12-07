@@ -1,6 +1,7 @@
 // Right-hand details panel: the task's summary (when it says more than the title), running subagents, everything the
 // session made (artifacts, links, media, files), then the details (folder, branch, connectors, model, place).
 import { type ReactElement, useEffect, useMemo, useState } from 'react';
+import { record } from './undo.ts';
 import { api, type ChatEvent, type GitInfo, type LinearIssue, type Link, type Subagent, type Task } from './api.ts';
 import { I } from './icons.tsx';
 import { ModelLabel } from './Models.tsx';
@@ -12,6 +13,8 @@ import { isMine } from './team.ts';
 import { JobButtons, pausedTip } from './jobs.tsx';
 import { PreviewsPanel } from './Previews.tsx';
 import { WorkPanel } from './WorkList.tsx';
+import { planOf, showPlan } from './plan.ts';
+import { StepsPanel } from './Steps.tsx';
 
 const URL_RE = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s)<>"'`\]]+)/g;
 const MEDIA_RE = /\.(mp4|webm|mov|png|jpe?g|gif|webp)$/i;
@@ -366,6 +369,7 @@ const FILTERS: { id: string; label: string; kinds: OutKind[] }[] = [
 /** Running subagents on top in a raised card, then one list of everything the session made, newest first, with filter chips. */
 export function Panel({ task, events, info, onConnectors, onPreview }: PanelProps) {
   const outputs = useMemo(() => collectOutputs(events ?? []).reverse(), [events]);
+  const steps = useMemo(() => planOf(events ?? []), [events]);
   const linear = useLinear(task.id, events?.length ?? 0);
   const [filter, setFilter] = useState('all');
   const kinds = FILTERS.find((f) => f.id === filter)?.kinds ?? [];
@@ -376,6 +380,7 @@ export function Panel({ task, events, info, onConnectors, onPreview }: PanelProp
       {onPreview && <PreviewsPanel task={task} onOpen={onPreview} />}
       <TaskBrief task={task} />
       <RunningCard key={`r${task.id}`} list={task.subagents ?? []} />
+      {showPlan(steps) && <StepsPanel plan={steps} live={!!task.busy} />}
       {task.bot && !task.channel ? <WorkPanel key={`w${task.id}`} task={task} /> : <Scheduled task={task} />}
       <LinearRows key={`i${task.id}`} issues={linear} />
       {outputs.length > 0 && <section>
@@ -463,7 +468,7 @@ function Scheduled({ task }: { task: Task }) {
               onDoubleClick={() => {
                 if (!isMine(task)) return;
                 const t = window.prompt('Name of this scheduled job', j.title || schedTitle(j.prompt));
-                if (t !== null) void api.nameJob(task.id, j.id, t);
+                if (t !== null) (record(`Renamed the job “${j.title || schedTitle(j.prompt)}”`, () => api.nameJob(task.id, j.id, j.title ?? '')), void api.nameJob(task.id, j.id, t));
               }}
               title={[j.prompt, j.fresh ? 'Each run is a short session of its own' : '', j.model ? `Model: ${j.model}` : '', j.gate ? `Gate: ${j.gate}${j.skips ? ` (${j.skips} skipped)` : ''}` : '', j.connectors?.length ? `Connectors: ${j.connectors.join(', ')}` : '', j.tally ? `Since ${new Date(j.tally.since).toLocaleDateString()}: ${j.tally.checks} checks, ${j.tally.runs} runs, ${j.tally.quiet} quiet` : '', 'Double-click to rename'].filter(Boolean).join('\n')}
             >

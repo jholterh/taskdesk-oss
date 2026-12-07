@@ -10,7 +10,7 @@ import { openApproval, type Approval } from './approval.ts';
 import type { Bot } from './bots.ts';
 import type { JobLast, WorkItem } from './worklist.ts';
 import { EDIT_TOOLS, gitOf } from './gitplace.ts';
-import { applyPlan, doneTodosOf, isPlanTool, nowOf, openTodosOf, type PlanItem } from './now.ts';
+import { doneTodosOf, isPlanTool, nowOf, openTodosOf, planOf, type PlanItem } from './now.ts';
 
 export const DATA_DIR = process.env.TASKDESK_DATA ?? path.join(os.homedir(), '.taskdesk');
 const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
@@ -76,6 +76,12 @@ export type Task = {
   /** When the task was last archived (the Archived list sorts by it); absent while it is not archived. */
   archivedAt?: number;
   queue: { text: string; mode: 'wait' | 'continue' }[];
+  /** Server: the session went on in its unit's relay while the service restarted (`detach` in runner.ts); the next
+   *  start attaches again from `offset` (recover). `pending`: Claude Code's requests no service answered yet; `run`:
+   *  the turn's state (runner.ts RunSnap); `init`: Claude Code's answer to the SDK's first `initialize` (relaychild.ts).
+   *  A Codex or agy turn: `engine` (runner.ts EngineSnap) and `token`, the task's MCP token its CLI still sends.
+   *  Cleared once read. */
+  relay?: { unit: string; offset: number; pending: string[]; at: number; init?: unknown; run: Record<string, unknown>; engine?: Record<string, unknown>; token?: string } | null;
   /** Taskdesk's notes for the agent's next turn (streams.ts: a part was split off while it was idle). */
   notes?: string[];
   lastMode: 'wait' | 'continue';
@@ -304,8 +310,9 @@ function writeFailed(e: unknown) {
 /** Why the last write failed, while it still fails (disk.ts shows it). */
 export const writeProblem = () => lastWriteError || null;
 
-/** Writes what is still unsaved; true when everything is on disk. */
-function flush(): boolean {
+/** Writes what is still unsaved; true when everything is on disk. `withTasks: false`: only the event lines (an event
+ *  append), tasks.json waits for save()'s timer, so a busy turn does not rewrite the whole task list per event. */
+function flush(withTasks = true): boolean {
   try {
     for (const [taskId, lines] of unwritten) {
       // A failed append may have left half a line: start on a new line, the loader skips the broken one.
@@ -315,7 +322,7 @@ function flush(): boolean {
       broken.delete(taskId);
       unwritten.delete(taskId);
     }
-    if (tasksDirty) {
+    if (tasksDirty && withTasks) {
       const tmp = `${TASKS_FILE}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(tasks, null, 2));
       fs.renameSync(tmp, TASKS_FILE);
@@ -333,7 +340,7 @@ function flush(): boolean {
 /** Events of a task go to disk in order: a line waits behind the ones that could not be written yet. */
 function appendEventLine(taskId: string, line: string) {
   unwritten.set(taskId, (unwritten.get(taskId) ?? '') + line);
-  flush();
+  flush(false);
 }
 
 let saveTimer: NodeJS.Timeout | null = null;
@@ -548,6 +555,7 @@ export function addEvent(taskId: string, input: EventInput): ChatEvent {
   emit({ type: 'event', taskId, event: ev });
   if (ev.kind === 'ask') syncAsking(taskId);
   if (ev.kind === 'done') syncTodos(taskId);
+  if (ev.kind === 'done' || ev.kind === 'user') plans.delete(taskId);
   if (ev.kind === 'tool') syncNow(taskId, ev);
   return ev;
 }
@@ -561,10 +569,11 @@ export function patchEvent(taskId: string, eventId: string, fields: Record<strin
   }
   Object.assign(ev, fields);
   appendEventLine(taskId, `${JSON.stringify({ patch: eventId, fields })}\n`);
-  emit({ type: 'event', taskId, event: ev });
+  // `patch`: an update of an event already sent (a card answered or closed), not a new one (channels.ts sends only new ones).
+  emit({ type: 'event', taskId, event: ev, patch: true });
   if (ev.kind === 'ask') syncAsking(taskId);
   if (ev.kind === 'done' || 'hidden' in fields) syncTodos(taskId);
-  if (ev.kind === 'tool' && isPlanTool(ev.name)) plans.delete(taskId);
+  if ((ev.kind === 'tool' && isPlanTool(ev.name)) || 'hidden' in fields) plans.delete(taskId);
 }
 
 /** Keeps Task.openTodos in step with the newest done card (the person's "Your to-dos", also after Archive). */
@@ -587,19 +596,18 @@ export function syncTodos(taskId: string) {
   emit({ type: 'task', task });
 }
 
-/** The plan of each task's session as its tool events built it (rebuilt from the events when missing). */
+/** The step list of each task's chat (planOf: also closed by a done card, gone once the agent stops following it),
+ *  rebuilt from the events when missing. */
 const plans = new Map<string, PlanItem[] | null>();
 
 /** Keeps Task.now (what the agent does right now) in step while it works. */
 function syncNow(taskId: string, ev: Extract<ChatEvent, { kind: 'tool' }>) {
   const task = getTask(taskId);
   if (!task) return;
+  // Every tool call can make a list stale (planOf counts them), so the list is read again from the events; the
+  // cache only saves that work for the calls between two changes of the list.
   let plan = plans.get(taskId);
-  if (plan === undefined) {
-    plan = null;
-    for (const e of storedEvents(taskId)) if (e.kind === 'tool' && isPlanTool(e.name) && e !== ev) plan = applyPlan(plan, e);
-  }
-  if (isPlanTool(ev.name)) plan = applyPlan(plan, ev);
+  if (plan === undefined || isPlanTool(ev.name) || plan) plan = planOf(storedEvents(taskId));
   plans.set(taskId, plan);
   const now = nowOf(plan, isPlanTool(ev.name) ? null : ev) ?? task.now ?? null;
   if (!now || (task.now && task.now.text === now.text && task.now.step === now.step && task.now.of === now.of)) return;

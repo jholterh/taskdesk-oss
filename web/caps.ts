@@ -62,14 +62,15 @@ export const getCaps = () => current;
 export type Feature =
   | 'awake' // ⇧W keep awake: the computer
   | 'mac' // ⇧D your computer: a server
-  | 'tile' // ⌥⌘L Taskdesk left, Chrome right: the desktop app
   | 'private' // ⌥⌘P private sessions: the desktop app showing a server
   | 'iphone' // ⇧I Pair phone: the phone listener (or the linked server)
   | 'browser' // ⇧B server browser, or the Taskdesk Chrome of a Mac linked to a server
   | 'voice' // ⌃⌥R voice messages: transcription is set up
   | 'update' // ⇧U update now
   | 'incognito' // ⇧⌘U incognito tasks
-  | 'logins'; // ⇧L connector logins: multiplayer
+  | 'logins' // ⇧L connector logins: multiplayer
+  | 'passwords' // Settings › Passwords (N, I): a server
+  | 'mesh'; // Settings › Taskdesk network (C, P): the server runs it
 
 export function has(f: Feature, c: Caps): boolean {
   switch (f) {
@@ -77,8 +78,6 @@ export function has(f: Feature, c: Caps): boolean {
       return !c.server;
     case 'mac':
       return c.server;
-    case 'tile':
-      return c.electron;
     case 'private':
       return c.electron && c.server;
     case 'iphone':
@@ -93,6 +92,10 @@ export function has(f: Feature, c: Caps): boolean {
       return c.incognito;
     case 'logins':
       return c.multiplayer;
+    case 'passwords':
+      return c.server;
+    case 'mesh':
+      return c.mesh === true;
   }
 }
 
@@ -101,13 +104,18 @@ const HELP_KEYS: Record<string, Feature> = {
   '⇧W': 'awake',
   '⇧D': 'mac',
   '⇧D, C': 'mac',
-  '⌥⌘L': 'tile',
+  '⇧D, A': 'mac',
+  '⇧D, U': 'mac',
   '⌥⌘P': 'private',
   '⇧I': 'iphone',
   '⇧B': 'browser',
-  '⇧E': 'browser',
+  '⇧V': 'browser',
   '⌃⌥R': 'voice',
   '⇧U': 'update',
+  'N  (Passwords)': 'passwords',
+  'I  (Passwords)': 'passwords',
+  'C  (Taskdesk network)': 'mesh',
+  'P  (Taskdesk network)': 'mesh',
 };
 
 /** Whether a `?` help row shows (by its key column). */

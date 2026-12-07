@@ -118,6 +118,13 @@ test('a name a connected vault uses already is refused', () => {
   assert.throws(() => pw.createVault(P, { name: 'Work', level: 'free' }), /connected vault/);
 });
 
+test("another manager's vault never takes a Taskdesk vault's name, and the Taskdesk vault keeps working", () => {
+  const v = pw.createVault(P, { name: 'Shared', level: 'free' });
+  assert.throws(() => sl.putVault(P, { name: 'Shared', account: 'x', tier: 'free', token: `ops_${'S'.repeat(60)}` }), /already set up/);
+  assert.equal(sl.vaultsOf(P).find((x) => x.slug === v.slug)?.manager, 'taskdesk');
+  assert.ok(readLoginToken(P, v.slug));
+});
+
 test('agents: never the site, the title or an empty field of a saved login; the original stays in the history', () => {
   const v = pw.createVault(P, { name: 'Guarded', level: 'free' });
   const made = pw.agentChange(P, { op: 'create', vault: v.slug, fields: { url: 'https://bank.example', title: 'Bank', username: 'alice', password: PASSWORD } });
@@ -192,6 +199,14 @@ test('the phone reads and changes a vault itself: its keep copy opens the key, i
   const added = pw.putSealedItem(P, v.slug, { id, title: 'NAS', urls: ['nas.example.com'], fields: { password: sealed.seal(shown.publicKey, NEW, pw.fieldAad(P, v.slug, id, 'password')) } });
   assert.equal(added.id, id);
   assert.deepEqual(added.hosts, ['nas.example.com']);
+  // A login the phone saved from another app (Android autofill, Credential Manager): the app stays in `urls` so the
+  // phone fills it again, but it is never a host (agents match hosts only); a malformed app address is dropped.
+  const appId = 'zyxwvutsrqponmlkjihgfedcba';
+  const fromApp = pw.putSealedItem(P, v.slug, { id: appId, kind: 'login', title: 'Example app', urls: ['androidapp://com.example.app', 'androidapp://not a package', 'https://app.example.com'], fields: { username: sealed.seal(shown.publicKey, 'casey', pw.fieldAad(P, v.slug, appId, 'username')), password: sealed.seal(shown.publicKey, NEW, pw.fieldAad(P, v.slug, appId, 'password')) } });
+  assert.deepEqual(fromApp.urls, ['androidapp://com.example.app', 'https://app.example.com']);
+  assert.deepEqual(fromApp.hosts, ['app.example.com']);
+  assert.equal(sealed.open(priv, shown.publicKey, fromApp.fields.username!, pw.fieldAad(P, v.slug, appId, 'username')), 'casey');
+  assert.equal(pw.appUrl('ANDROIDAPP://com.example.app/'), 'androidapp://com.example.app');
   assert.throws(() => pw.putSealedItem(P, v.slug, { id: it.id, fields: { password: sealed.seal(phonePub, NEW, pw.fieldAad(P, v.slug, it.id, 'password')) } }), /not sealed to this vault/);
   // Down to free only with the key the phone opened.
   assert.throws(() => pw.setLevel(P, v.slug, 'free'), /Only your phone/);

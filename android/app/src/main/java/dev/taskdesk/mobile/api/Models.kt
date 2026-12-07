@@ -37,10 +37,17 @@ data class TaskItem(
     override val followers: List<String>? = null,
     /** A Bot's work list (web/worklist.ts): its one-off work; the routines are `workflow`. */
     val work: List<WorkItem>? = null,
+    /** The pages an agent opened in the preview (server Task.previews, newest first, at most 8): Previews.kt. */
+    val previews: List<PreviewRef>? = null,
+    /** Waiting for room (server/placement.ts): neither the server nor the person's computer has room; Start now starts it on the server. */
+    val placeWait: PlaceWait? = null,
 ) : ViewTask, PeopleTask {
+    /** One page of the preview: a task's file (`/preview/…`) or a web address, the agent's label, when (ms). */
+    @Serializable data class PreviewRef(val url: String = "", val label: String = "", val at: Double = 0.0)
+    @Serializable data class PlaceWait(val since: Double = 0.0, val reason: String = "")
     /** One item of a Bot's work list. `status`: backlog | doing | done. */
     @Serializable data class WorkItem(val id: String = "", val title: String = "", val status: String = "backlog", val note: String? = null, val from: String? = null, val url: String? = null, val createdAt: Double = 0.0, val updatedAt: Double = 0.0, val doneAt: Double? = null)
-    @Serializable data class OpenTodo(val i: Int = 0, val text: String = "", val due: String? = null, val group: String? = null, val agentTask: String? = null)
+    @Serializable data class OpenTodo(val i: Int = 0, val text: String = "", val due: String? = null, val group: String? = null, val agentTask: String? = null, val remind: List<Int>? = null)
     @Serializable data class Route(val pick: String? = null)
     @Serializable data class Workflow(val jobs: List<Job> = emptyList()) {
         /** `about`: what each run checks, in plain words; `last`: how the last run ended (quiet | report | failed). */
@@ -202,6 +209,8 @@ data class ChatEvent(
     val notes: String? = null,
     val group: String? = null,
     val due: String? = null,
+    /** Reminder steps: minutes before the due time (web/todos.ts `REMIND_STEPS`); the due time itself always reminds. */
+    val remind: List<Int>? = null,
     val done: Boolean? = null,
     val doneAt: Double? = null,
     val taskId: String? = null,
@@ -209,6 +218,45 @@ data class ChatEvent(
     val agentTask: String? = null,
     val at: Double = 0.0,
 )
+/** One issue (server/issues.ts `Issue`, GET /api/issues). `assignee`: a person id, "agent" or null (nobody yet). */
+@Serializable data class Issue(
+    val id: String = "",
+    /** "TD-12": the group's key and a number. */
+    val key: String = "",
+    val text: String = "",
+    val notes: String? = null,
+    /** backlog | todo | progress | review | done | canceled */
+    val status: String = "backlog",
+    /** 0 none, 1 urgent, 2 high, 3 medium, 4 low. */
+    val priority: Int = 0,
+    val labels: List<String> = emptyList(),
+    val group: String? = null,
+    val assignee: String? = null,
+    val creator: String = "",
+    val due: String? = null,
+    /** Reminder steps, minutes before the due time (server/todos.ts sends them). */
+    val remind: List<Int>? = null,
+    val doneAt: Double? = null,
+    /** The task it came from. */
+    val taskId: String? = null,
+    /** The task an agent does it in. */
+    val agentTask: String? = null,
+    val order: Double = 0.0,
+    val at: Double = 0.0,
+    val updatedAt: Double = 0.0,
+)
+@Serializable data class IssueGroup(val id: String = "", val name: String = "", val color: String = "", val key: String = "")
+@Serializable data class IssueLabel(val name: String = "", val color: String = "")
+@Serializable data class IssuePerson(val id: String = "", val name: String = "")
+/** GET /api/issues: the issues the person sees, their groups, the labels in use, the people and who "me" is. */
+@Serializable data class IssueList(
+    val issues: List<Issue> = emptyList(),
+    val groups: List<IssueGroup> = emptyList(),
+    val labels: List<IssueLabel> = emptyList(),
+    val people: List<IssuePerson> = emptyList(),
+    val me: String = "",
+)
+
 @Serializable data class TodosPage(val todos: List<OwnTodo> = emptyList(), val groups: List<TodoGroup> = emptyList())
 
 /** One Bot with its stats (GET /api/bots, server bots.ts). */
@@ -241,7 +289,7 @@ data class ChatEvent(
     val sending: Boolean = true,
     val offers: Boolean = true,
     val reports: List<BugReportRow> = emptyList(),
-    /** Where "Take it to GitHub" opens the issue, e.g. "linedesk/taskdesk". */
+    /** Where "Take it to GitHub" opens the issue, e.g. "taskdeskdev/taskdesk". */
     val repo: String? = null,
     /** The person's GitHub login, null when not signed in (the agent then asks). */
     val github: String? = null,

@@ -1,6 +1,6 @@
 // The conversation of one task, laid out like Claude Code desktop.
 import { withFace } from "./botface.ts";
-import { deferSend, RefChips, useAttachments } from "./Attach.tsx";
+import { deferSend, keptKey, RefChips, useAttachments } from "./Attach.tsx";
 import { deleteRef, dropRef, insertRef, parseFileLine, refParts } from "./imagerefs.ts";
 import { useVoice, VoiceBar, VoiceHead, VoiceMic, isVoiceKey } from "./Voice.tsx";
 import type { Recording } from "./voice.ts";
@@ -19,7 +19,8 @@ import {
   type Task,
 } from "./api.ts";
 import { remindAtOf, whenText } from "./when.ts";
-import { ArtifactCards, artifactsIn, isArtifact } from "./Artifact.tsx";
+import { pickName, splitPicks, type PickedShown } from "./picker.ts";
+import { ArtifactCards, artifactsIn, isArtifact, PICKED_EVENT, type PickedDetail } from "./Artifact.tsx";
 import { I } from "./icons.tsx";
 import { isServerMode } from "./mode.ts";
 import { linkChoice, openLinkAs, previewLink } from "./links.ts";
@@ -35,7 +36,11 @@ import { archiveLabel } from "./view.ts";
 import { OpenCards } from "./Dock.tsx";
 import { closeAnswered } from "./approval.ts";
 import { ChatFind } from "./ChatFind.tsx";
+import { planOf, showPlan } from "./plan.ts";
+import { StepStrip } from "./Steps.tsx";
 import { OPEN_FIND } from "./find.ts";
+import { FolderRefPicker } from "./FolderRef.tsx";
+import { atTrigger, insertFolder, nativePicker, pickedLabels } from "./folderrefs.ts";
 import { DROP_QUOTE, QUOTE_MSG, excerptOf, sourceOf, splitQuote, whoOf, withQuote, type Quote } from "./quote.ts";
 
 /** Tooltip for an owner-only button: its own text, or (a teammate's task) who may use it. */
@@ -44,19 +49,13 @@ const tipFor = (task: Task, action: OwnerAction, tip: string) => (canDo(task, ac
 /** Q or ⌘K "Ask a question" (App.tsx): the reply box opens as a question field. */
 const ASK_KEY = "taskdesk:ask";
 
-type Ev<K extends ChatEvent["kind"]> = Extract<ChatEvent, { kind: K }>;
+import { toItems, type Ev, type Item, type Tool } from "./chatitems.ts";
 
 /** An "Explain" click as a short message: only what it asks about, not the whole instruction to the agent. */
 function explainText(text: string): string {
   const m = /"([^"]+)"/.exec(text);
   return m ? `Explain “${m[1]}”` : "Explain";
 }
-
-type Tool = Ev<"tool"> | Ev<"command">;
-type Item =
-  | { type: "event"; ev: ChatEvent }
-  | { type: "echo"; ev: Ev<"assistant"> }
-  | { type: "tools"; id: string; tools: Tool[] };
 
 /** The question card a command run belongs to. */
 export type CardRef = { askId: string; index: number };
@@ -76,54 +75,6 @@ export function cardRuns(
     )
       runs[e.index] = e;
   return runs;
-}
-
-// Plan bookkeeping and tool loading show as the plan card, not as steps.
-const HIDDEN_TOOLS = new Set([
-  "TodoWrite",
-  "TaskCreate",
-  "TaskUpdate",
-  "TaskList",
-  "TaskGet",
-  "ToolSearch",
-]);
-
-/** Turn events into chat items: runs of tool calls become one collapsible line; repeats after cards are dropped. */
-function toItems(events: ChatEvent[]): Item[] {
-  const items: Item[] = [];
-  let prev: ChatEvent | null = null;
-  // An answered card stays where it was while it was open (at the bottom): right above the message that answered
-  // it, not up above the text the agent wrote after asking.
-  const isReply = (e: ChatEvent) => e.kind === "user" && e.by !== "orchestrator" && !e.hidden;
-  const held: Item[] = [];
-  const hasReplyAfter = (i: number) => events.slice(i + 1).some(isReply);
-  const byVoice = voiceAnswered(events);
-  for (const [i, ev] of events.entries()) {
-    if (ev.hidden) continue;
-    if (isReply(ev) && held.length) items.push(...held.splice(0));
-    const skip =
-      (ev.kind === "user" && ev.by === "orchestrator") ||
-      (ev.kind === "tool" && HIDDEN_TOOLS.has(ev.name));
-    // Text right after a question or summary card mostly repeats it: drop short repeats, fold long ones.
-    if (
-      ev.kind === "assistant" &&
-      prev &&
-      (prev.kind === "ask" || prev.kind === "done")
-    ) {
-      prev = ev;
-      if (ev.text.length > 400) items.push({ type: "echo", ev });
-      continue;
-    }
-    if (ev.kind !== "tool" || !HIDDEN_TOOLS.has(ev.name)) prev = ev;
-    if (skip) continue;
-    if (ev.kind === "tool" || ev.kind === "command") {
-      const last = items[items.length - 1];
-      if (last?.type === "tools") last.tools.push(ev);
-      else items.push({ type: "tools", id: ev.id, tools: [ev] });
-    } else if (ev.kind === "ask" && (ev.answered || byVoice.has(ev.id)) && hasReplyAfter(i)) held.push({ type: "event", ev });
-    else items.push({ type: "event", ev });
-  }
-  return [...items, ...held];
 }
 
 const VERB: Record<string, [string, string]> = {
@@ -328,26 +279,56 @@ function splitAttachments(text: string) {
   return { body: text.slice(0, i).trim(), files: lines.map((l) => l.path), refs };
 }
 
-/** The body with each "[image #n]" of an attached image as a chip (its thumbnail and label; a click opens it). */
-function withRefChips(body: string, refs: Map<number, string>) {
+const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+
+/** The body with each "[image #n]" of an attached image as a chip (its thumbnail and label; a click opens it). An image
+ *  that is an element picked in the preview (`picks`) reads as that element: its name next to the screenshot. */
+// The pick icon of icons.tsx as markup (the chips are HTML inside Md): an element, not an image, at a glance.
+const PICK_SVG = '<svg class="pick-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3H5a2 2 0 0 0-2 2v4M3 13v2M13 3h2M19 3a2 2 0 0 1 2 2v2M3 19a2 2 0 0 0 2 2h4"/><path d="M12 12l3.6 9 1.4-3.9 3.9-1.4z"/></svg>';
+
+function withRefChips(body: string, refs: Map<number, string>, picks: Map<number, PickedShown> = new Map()) {
   if (!refs.size) return body;
   return refParts(body)
     .map((p) => {
       if (typeof p === "string") return p;
       const f = refs.get(p.n);
       if (!f) return `[image #${p.n}]`;
+      const pick = picks.get(p.n);
+      if (pick) {
+        const tip = esc(`Element from the preview: ${pick.selector || pick.what}${pick.source ? ` · ${pick.source}` : ""} · Click to see it`);
+        return `<span class="img-ref pick-ref" data-n="${p.n}" data-tip="${tip}">${PICK_SVG}${esc(pickName(pick.selector || pick.what))}</span>`;
+      }
       return `<span class="img-ref" data-n="${p.n}" data-tip="Open image #${p.n}"><img src="${mediaSrc(f)}" alt="">image #${p.n}</span>`;
     })
     .join("");
 }
 
-/** A quoted earlier message (quote.ts): whose and its first lines, with a bar on the left, like WhatsApp's reply. */
-export function QuoteBlock({ quote, onClick, onRemove }: { quote: Quote; onClick?: () => void; onRemove?: () => void }) {
+/** A quoted earlier message (quote.ts): whose and its first lines, with a bar on the left, like WhatsApp's reply.
+ *  `source` is the quoted message's whole text: its attached images show as a thumbnail on the right, and each
+ *  "[image #n]" of the excerpt reads "Image n" with an image icon instead of the raw label. */
+export function QuoteBlock({ quote, source, onClick, onRemove }: { quote: Quote; source?: string; onClick?: () => void; onRemove?: () => void }) {
   const who = quote.who === "the agent's message" ? "Agent" : quote.who === "my message" ? "You" : quote.who.replace(/'s message$/, "");
+  const { files, refs } = splitAttachments(source ?? "");
+  const images = files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f));
+  const parts = refParts(quote.excerpt);
+  // The thumbnail: the first image the excerpt names, else the message's first image.
+  const named = parts.flatMap((p) => (typeof p === "string" ? [] : [refs.get(p.n)])).find((f): f is string => !!f && images.includes(f));
+  const thumb = named ?? images[0];
   const inner = (
     <>
       <span className="quote-who">{who}</span>
-      <span className="quote-text">{quote.excerpt}</span>
+      <span className="quote-text">
+        {parts.map((p, i) =>
+          typeof p === "string" ? (
+            p
+          ) : (
+            <span key={i} className="quote-img">
+              <I.image size={13} />
+              Image {p.n}
+            </span>
+          ),
+        )}
+      </span>
     </>
   );
   return (
@@ -359,6 +340,12 @@ export function QuoteBlock({ quote, onClick, onRemove }: { quote: Quote; onClick
       ) : (
         <div className="quote-main">{inner}</div>
       )}
+      {thumb && (
+        <span className="quote-thumb">
+          <img src={mediaSrc(thumb)} alt="" />
+          {images.length > 1 && <span className="quote-more">+{images.length - 1}</span>}
+        </span>
+      )}
       {onRemove && (
         <button type="button" className="icon-btn sm quote-x" onClick={onRemove} data-tip="Remove the quote · esc" aria-label="Remove the quote">
           <I.close />
@@ -368,22 +355,48 @@ export function QuoteBlock({ quote, onClick, onRemove }: { quote: Quote; onClick
   );
 }
 
+/** The elements a message picked in the preview: one row each (its image number, the element, where it is written). */
+function PickedList({ picks }: { picks: PickedShown[] }) {
+  return (
+    <div className="msg-picks">
+      {picks.map((p, i) => (
+        <div key={i} className="msg-pick" data-tip={[p.selector, p.url].filter(Boolean).join(" · ")}>
+          <I.pick />
+          {p.n > 0 && <span className="msg-pick-n">image #{p.n}</span>}
+          <span className="msg-pick-what">{p.what}</span>
+          {p.source && <code className="msg-pick-src">{p.source}</code>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 /** The person's message: the text, then attached images and videos as previews, other files as names. */
-function UserMsg({ text, author, label, voice, children, onQuote }: { text: string; author?: string; label?: string; voice?: VoiceMeta; children?: ReactNode; onQuote?: (q: Quote) => void }) {
-  const { body: whole, files, refs } = splitAttachments(text);
+function UserMsg({ text, author, label, voice, children, onQuote, quoteSource }: { text: string; author?: string; label?: string; voice?: VoiceMeta; children?: ReactNode; onQuote?: (q: Quote) => void; quoteSource?: (q: Quote) => string | undefined }) {
+  const { body: withPicks, files, refs } = splitAttachments(text);
+  // Elements picked in the preview (picker.ts): a short list under the text, never the block the agent reads.
+  const { body: whole, picks } = splitPicks(withPicks);
   // A reply to an earlier message (quote.ts): the quote shows as a block above the text; a click jumps to that message.
   const { quote, body: rest } = splitQuote(whole);
   const body = quote ? rest.trim() : whole;
-  const media = files.filter((f) => /\.(png|jpe?g|gif|webp|mp4|webm|mov)$/i.test(f));
-  // A click on a chip in the text opens its image like a click on its tile.
+  // Picked elements named in the text show there as element chips; their screenshots then need no tile or row below.
+  const inText = new Set(refParts(body).flatMap((p) => (typeof p === "string" ? [] : [p.n])));
+  const pickByN = new Map(picks.filter((p) => p.n > 0 && inText.has(p.n) && refs.has(p.n)).map((p) => [p.n, p] as const));
+  const shots = new Set([...pickByN.keys()].map((n) => refs.get(n)!));
+  const listed = picks.filter((p) => !pickByN.has(p.n));
+  const media = files.filter((f) => /\.(png|jpe?g|gif|webp|mp4|webm|mov)$/i.test(f) && !shots.has(f));
+  const [shot, setShot] = useState<{ path: string; from: DOMRect } | null>(null);
+  // A click on a chip in the text opens its image like a click on its tile (an element's screenshot opens by itself).
   const openRef = (e: React.MouseEvent<HTMLDivElement>) => {
     const chip = (e.target as HTMLElement).closest<HTMLElement>(".img-ref");
     const f = chip && refs.get(Number(chip.dataset.n));
-    const i = f ? media.indexOf(f) : -1;
+    if (!f) return;
+    if (shots.has(f)) return setShot({ path: f, from: chip.getBoundingClientRect() });
+    const i = media.indexOf(f);
     if (i < 0) return;
     (e.currentTarget.parentElement?.querySelectorAll<HTMLElement>(".media-tiles > .media-tile")[i])?.click();
   };
-  const other = files.filter((f) => !media.includes(f));
+  const other = files.filter((f) => !media.includes(f) && !shots.has(f));
   // A teammate's message reads like the agent's (no bubble, a small name above); only my own keeps the bubble.
   const fromOther = !!author && author !== myId();
   return (
@@ -397,10 +410,10 @@ function UserMsg({ text, author, label, voice, children, onQuote }: { text: stri
         <div className="msg-author">{label}</div>
       )}
       {voice && <VoiceHead voice={voice} />}
-      {quote && <QuoteBlock quote={quote} onClick={onQuote ? () => onQuote(quote) : undefined} />}
+      {quote && <QuoteBlock quote={quote} source={quoteSource?.(quote)} onClick={onQuote ? () => onQuote(quote) : undefined} />}
       {body && (
         <div className="msg-body" onClick={openRef}>
-          <Md text={withRefChips(body, refs)} />
+          <Md text={withRefChips(body, refs, pickByN)} />
         </div>
       )}
       {voice?.state === "pending" && (
@@ -409,7 +422,9 @@ function UserMsg({ text, author, label, voice, children, onQuote }: { text: stri
           {voice.seconds > 6 && <i style={{ width: `${Math.min(70, 25 + voice.seconds * 2)}%` }} />}
         </div>
       )}
-      {media.length > 0 && <MediaList paths={media} tiles />}
+      {listed.length > 0 && <PickedList picks={listed} />}
+      {media.length > 0 && <MediaList paths={media} tiles picked={listed.length > 0} />}
+      {shot && <Lightbox paths={[shot.path]} start={0} from={shot.from} onClose={() => setShot(null)} />}
       {other.map((f) => (
         <div key={f} className="msg-file" title={f}>
           {f.split("/").pop()}
@@ -474,8 +489,9 @@ function SharpImg({ src, alt, onOpen }: { src: string; alt: string; onOpen: (fro
   );
 }
 
-/** `tiles`: the person's own attachments, a row of small previews (like the composer's) instead of full-width ones. */
-export function MediaList({ paths, tiles }: { paths: string[]; tiles?: boolean }) {
+/** `tiles`: the person's own attachments, a row of small previews (like the composer's) instead of full-width ones.
+ * `picked`: the message has elements from the preview; their screenshots (element-<n>.png) show whole, not cut. */
+export function MediaList({ paths, tiles, picked }: { paths: string[]; tiles?: boolean; picked?: boolean }) {
   const [open, setOpen] = useState<number | null>(null);
   const [from, setFrom] = useState<DOMRect | null>(null);
   if (!paths.length) return null;
@@ -490,7 +506,7 @@ export function MediaList({ paths, tiles }: { paths: string[]; tiles?: boolean }
             <button
               type="button"
               key={p}
-              className="media-tile"
+              className={picked && /(^|-)element-\d+\.png$/.test(name) ? "media-tile picked" : "media-tile"}
               onClick={(e) => {
                 setFrom(e.currentTarget.getBoundingClientRect());
                 setOpen(i);
@@ -669,7 +685,7 @@ export function ExplainBtn({ n, keys, what, asked, onExplain }: { n: number; key
   const tip = asked ? "Asked. The answer shows above this card" : `Explain this ${what} before you decide. Nothing is picked${keys && n <= 9 ? ` · ⌥${n}` : ""}`;
   return (
     <button type="button" className={`opt-explain${asked ? " asked" : ""}`} onClick={onExplain} data-tip={tip} aria-label={`Explain this ${what}`}>
-      ?
+      <I.question />
     </button>
   );
 }
@@ -1054,90 +1070,6 @@ function OrchestratorNote({ ev }: { ev: Ev<"orchestrator"> }) {
   );
 }
 
-type Todo = {
-  content: string;
-  status: "pending" | "in_progress" | "completed";
-  activeForm?: string;
-};
-
-/** The agent's current plan: from TodoWrite (older CLIs) or TaskCreate/TaskUpdate (newer ones). */
-function planOf(events: ChatEvent[]): Todo[] | null {
-  let plan: (Todo & { id: string })[] | null = null;
-  for (const ev of events) {
-    if (ev.kind !== "tool") continue;
-    let input: Record<string, unknown>;
-    try {
-      input = JSON.parse(ev.input);
-    } catch {
-      continue;
-    }
-    if (ev.name === "TodoWrite" && Array.isArray(input.todos)) {
-      plan = (input.todos as Todo[]).map((t, i) => ({
-        ...t,
-        id: String(i + 1),
-      }));
-    } else if (ev.name === "TaskCreate") {
-      plan ??= [];
-      const id = ev.result?.match(/#(\d+)/)?.[1] ?? String(plan.length + 1);
-      plan.push({
-        id,
-        content: String(input.subject ?? input.description ?? ""),
-        activeForm: input.activeForm as string | undefined,
-        status: "pending",
-      });
-    } else if (ev.name === "TaskUpdate" && plan) {
-      const t = plan.find((p) => p.id === String(input.taskId));
-      if (!t) continue;
-      if (input.status === "deleted") plan = plan.filter((p) => p !== t);
-      else if (typeof input.status === "string")
-        t.status = input.status as Todo["status"];
-      if (typeof input.subject === "string") t.content = input.subject;
-    }
-  }
-  return plan && plan.length ? plan : null;
-}
-
-function PlanCard({ todos }: { todos: Todo[] }) {
-  const [open, setOpen] = useState(true);
-  const done = todos.filter((t) => t.status === "completed").length;
-  return (
-    <div className="plan">
-      <button
-        type="button"
-        className="plan-head"
-        onClick={() => setOpen(!open)}
-      >
-        <span>Plan</span>
-        <span className="muted">
-          {done}/{todos.length}
-        </span>
-        <span className={`chev ${open ? "down" : ""}`}>
-          <I.chevron />
-        </span>
-      </button>
-      {open && (
-        <ul>
-          {todos.map((t, i) => (
-            <li key={i} className={t.status}>
-              <span className="todo-mark">
-                {t.status === "completed" ? (
-                  <I.check />
-                ) : t.status === "in_progress" ? (
-                  <span className="spin sm" />
-                ) : null}
-              </span>
-              {t.status === "in_progress" && t.activeForm
-                ? t.activeForm
-                : t.content}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-
 // --- Copy, rewind, fork, cancel (like Claude Code desktop) -------------------------------------------------------------
 
 const flashNote = (text: string) => window.dispatchEvent(new CustomEvent("taskdesk:flash", { detail: text }));
@@ -1172,7 +1104,7 @@ const isPersonMsg = (e: ChatEvent): e is UserEv => e.kind === "user" && e.by ===
 export const canRewind = (task: Task, e: ChatEvent): e is UserEv => isPersonMsg(e) && !!e.uuid && !e.queued && isMine(task);
 
 /** The text of a person's message without the attachment list. */
-const bodyOf = (text: string) => splitAttachments(text).body || text;
+const bodyOf = (text: string) => splitPicks(splitAttachments(text).body).body || text;
 const short = (text: string, n = 70) => {
   const one = bodyOf(text).replace(/\s+/g, " ").trim();
   return one.length > n ? `${one.slice(0, n - 1)}…` : one;
@@ -1397,7 +1329,6 @@ export function Chat(props: {
   onShell: () => void;
   onOpenClaude: () => void;
   onTogglePanel: () => void;
-  onTile?: () => void;
   /** Server mode: a button for the server browser's live view (⇧B), like on the iPhone; the globe (Chrome next to Taskdesk) stays. */
   onServerBrowser?: () => void;
   next?: { keys: string; left: number; run: () => void };
@@ -1579,7 +1510,7 @@ export function Chat(props: {
     () => [...(events ?? [])].reverse().find((e) => e.kind === "done")?.id,
     [events],
   );
-  const todos = useMemo(() => planOf(events ?? []), [events]);
+  const steps = useMemo(() => planOf(events ?? []), [events]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -1656,15 +1587,25 @@ export function Chat(props: {
   const { composing, onOpenComposer } = props;
   const [titleOpen, setTitleOpen] = useState(false);
   // An image added puts "[image #n]" in at the cursor (or at the end), a removed one takes it out (imagerefs.ts).
+  const pickNote = useRef("");
   const files = useAttachments({
     onImage: (n) => {
       const ta = composerRef.current;
       const at = ta && document.activeElement === ta ? ta.selectionStart : null;
       let caret = -1;
+      // A pick's comment (the preview's comment field) goes right after its label.
+      const note = pickNote.current;
+      pickNote.current = "";
       setDraft((cur) => {
         const r = insertRef(cur, at ?? cur.length, n);
-        caret = r.caret;
-        return r.text;
+        if (!note) {
+          caret = r.caret;
+          return r.text;
+        }
+        const head = r.text.slice(0, r.caret).replace(/ $/, "");
+        const tail = r.text.slice(r.caret);
+        caret = head.length + 1 + note.length + 1;
+        return `${head} ${note}\n${tail.replace(/^ /, "")}`;
       });
       requestAnimationFrame(() => {
         const el = composerRef.current;
@@ -1672,13 +1613,59 @@ export function Chat(props: {
       });
     },
     onImageRemoved: (n) => setDraft((cur) => dropRef(cur, n)),
-  });
+  }, keptKey(task.id));
+  // An element picked in this task's preview (Artifact.tsx): its screenshot as an image chip at the cursor (or the end),
+  // with its description for the agent (picker.ts, the block before the file list).
+  const addFiles = files.add;
+  const addPick = files.addPick;
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<PickedDetail>).detail;
+      if (d?.taskId !== task.id) return;
+      if (d.file) {
+        pickNote.current = d.note ?? "";
+        addFiles([d.file], { pick: d.pick });
+      } else {
+        // No screenshot, so no label in the text: the comment stays with the element (its block's comment line).
+        addPick(d.note ? { ...d.pick, comment: d.note } : d.pick);
+      }
+    };
+    window.addEventListener(PICKED_EVENT, on);
+    return () => window.removeEventListener(PICKED_EVENT, on);
+  }, [task.id, addFiles, addPick]);
   // Dropped or pasted files need the reply box, so it opens for them.
   useEffect(() => {
     if (files.items.length && !composing) onOpenComposer();
   }, [files.items.length, composing, onOpenComposer]);
   // Files still uploading do not hold the message back: it shows at once, the send waits for them (deferSend).
   const canSend = !!draft.trim() || files.items.some((it) => !it.error);
+  // A folder reference (folderrefs.ts): the picker replaces text[from, to) (the typed "@", or nothing) with "@<path>/".
+  const [folderPick, setFolderPick] = useState<{ from: number; to: number } | null>(null);
+  // The folder button: in the desktop app this computer's own Open dialog (files and folders), in a browser the
+  // built-in picker. A typed "@" always opens the built-in one (the task folder's subfolders).
+  const openFolderPick = async () => {
+    const ta = composerRef.current;
+    const at = ta ? (document.activeElement === ta ? ta.selectionStart : ta.value.length) : draft.length;
+    const native = nativePicker();
+    if (!native) return setFolderPick({ from: at, to: at });
+    const label = pickedLabels((await native().catch(() => null)) ?? [], isServerMode());
+    if (label) putRef(at, at, label);
+    else ta?.focus();
+  };
+  const putRef = (from: number, to: number, label: string) => {
+    const r = insertFolder(composerRef.current?.value ?? draft, from, to, label);
+    setDraft(r.text);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      el?.focus();
+      el?.setSelectionRange(r.caret, r.caret);
+    });
+  };
+  const pickFolder = (label: string) => {
+    const at = folderPick;
+    setFolderPick(null);
+    if (at) putRef(at.from, at.to, label);
+  };
 
   // A voice message: the mic (or ⌃⌥R) records, Send (↵ or ⌃⌥R) sends it at once with the typed text and files.
   const sendVoice = (rec: Recording | null) => {
@@ -1856,18 +1843,6 @@ export function Chat(props: {
     </>
   );
   const renderItem = (it: Item): ReactNode => {
-  if (it.type === "echo")
-    return (
-      <details key={it.ev.id} className="echo" data-ev={it.ev.id}>
-        <summary>
-          More from the agent
-          <span className="chev">
-            <I.chevron />
-          </span>
-        </summary>
-        <Md text={it.ev.text} className="msg-agent" />
-      </details>
-    );
   if (it.type === "tools")
     return (
       <ToolGroup
@@ -1890,6 +1865,7 @@ export function Chat(props: {
         <div key={ev.id} className="msg-row user" data-ev={ev.id}>
         <UserMsg
           onQuote={jumpToQuote}
+          quoteSource={(q) => sourceOf(quotable, q)?.text}
           text={ev.explain ? explainText(ev.text) : ev.text}
           voice={ev.voice}
           author={isMultiplayer() && ev.by === "person" ? authorOf(ev, task) : undefined}
@@ -2022,6 +1998,8 @@ export function Chat(props: {
               onBlur={() => setRenaming(false)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
+                  // Handled here: the app must not also open the reply box on this Enter.
+                  e.preventDefault();
                   actions.rename(task, e.currentTarget.value);
                   setRenaming(false);
                 }
@@ -2157,11 +2135,6 @@ export function Chat(props: {
                 <I.server />
               </button>
             )}
-            {props.onTile && (
-              <button type="button" className="icon-btn" onClick={props.onTile} data-tip="Taskdesk left, Chrome right · ⌥⌘L" aria-label="Taskdesk left, Chrome right">
-                <I.globe />
-              </button>
-            )}
             <button
               type="button"
               className={`icon-btn ${props.panelOpen ? "on" : ""}`}
@@ -2192,7 +2165,6 @@ export function Chat(props: {
                   ]
                 : []),
               ...(props.onServerBrowser ? [{ label: "Server browser", keys: "⇧B", run: props.onServerBrowser }] : []),
-              ...(props.onTile ? [{ label: "Taskdesk left, Chrome right", keys: "⌥⌘L", run: props.onTile }] : []),
               { label: "Rename", run: () => setRenaming(true), off: !canDo(task, "rename") },
             ]}
           />
@@ -2289,14 +2261,13 @@ export function Chat(props: {
       </div>
       <div className="chat-foot">
       <div className="chat-foot-main">
-        {todos && todos.some((t) => t.status !== "completed") && (
-          <PlanCard todos={todos} />
-        )}
+        {task.busy && showPlan(steps) && <StepStrip key={task.id} plan={steps} />}
         {composing && (
           <div className="composer">
             {quote && (
               <QuoteBlock
                 quote={quote}
+                source={quotable.find((e) => e.id === quote.id)?.text}
                 onClick={() => scrollToEvent(quote.id) || flashNote("That message is no longer in this chat")}
                 onRemove={() => {
                   setQuote(null);
@@ -2306,6 +2277,16 @@ export function Chat(props: {
             )}
             {files.chips}
             {files.picker}
+            {folderPick && (
+              <FolderRefPicker
+                base={task.cwd}
+                onPick={pickFolder}
+                onClose={() => {
+                  setFolderPick(null);
+                  requestAnimationFrame(() => composerRef.current?.focus());
+                }}
+              />
+            )}
             <textarea
               ref={composerRef}
               // On a phone the box is always there: no keyboard until it is tapped.
@@ -2333,7 +2314,13 @@ export function Chat(props: {
                         : "Reply"
               }
               rows={Math.min(10, Math.max(1, draft.split("\n").length))}
-              onChange={(e) => setDraft(e.target.value)}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                // "@" at the start of a word opens the folder picker (folderrefs.ts).
+                const ne = e.nativeEvent as InputEvent;
+                const at = ne.inputType === "insertText" && ne.data === "@" ? atTrigger(e.target.value, e.target.selectionStart) : -1;
+                if (at >= 0) setFolderPick({ from: at, to: at + 1 });
+              }}
               onKeyDown={(e) => {
                 // A quote (quote.ts): ⌥↑ / ⌥↓ quote an older / newer message (esc drops it: DROP_QUOTE).
                 if (e.altKey && !e.metaKey && !e.ctrlKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
@@ -2366,6 +2353,7 @@ export function Chat(props: {
               target={composerRef}
               text={draft}
               images={files.previews}
+              picks={files.pickNames}
               onMove={(text, caret) => {
                 setDraft(text);
                 requestAnimationFrame(() => {
@@ -2387,6 +2375,16 @@ export function Chat(props: {
                   aria-label="Attach files"
                 >
                   <I.clip />
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn sm"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={openFolderPick}
+                  data-tip="Reference files or folders · or type @ for the task folder"
+                  aria-label="Reference files or folders"
+                >
+                  <I.folder />
                 </button>
                 <VoiceMic voice={voice} />
                 <ModelLabel task={task} button />{" "}
@@ -2469,7 +2467,7 @@ function StatusBadge({ task }: { task: Task }) {
           : task.pending === "done"
             ? ["Done", "muted"]
             : task.pending === "error" || task.pending === "limit"
-              ? [task.pending === "error" ? "Error" : "Usage limit", "bad"]
+              ? [task.pending === "error" ? "Error" : task.limitLogin ? "Login expired" : "Usage limit", "bad"]
               : task.pending === "stopped"
                 ? ["Stopped", "muted"]
                 : ["Your turn", "strong"];
