@@ -59,6 +59,7 @@ import { UsagePage } from "./Usage.tsx";
 import { Logins } from "./Logins.tsx";
 import { MAC_EVENT, MacDialog, SITE_LOGINS_EVENT, closingText, SiteLoginRequests, USE_MAC, refreshMac, useMac } from "./Mac.tsx";
 import { PairPhone } from "./PairPhone.tsx";
+import { NetworkPage } from "./Network.tsx";
 import { BugReport, type ReportOpen } from "./BugReport.tsx";
 import { clientInfo, statusText, takeScreenshot } from "./bugreport.ts";
 import type { BugReportRow, ServerUpdate, VersionInfo } from "./api.ts";
@@ -74,7 +75,7 @@ import { connectPrompt } from "./connectorCatalog.ts";
 import { NEW_TODO, TODOS_EVENT, TodosPage, YourTodos } from "./Todos.tsx";
 import { LaterPage, WorkflowsPage } from "./TaskPages.tsx";
 import { withFace } from "./botface.ts";
-import { BotSettings, BotsBoard, BotsSide, BotTiles, companiesOf, unitsOf, HireBot, TEMPLATES, type BotTemplate, type Hire } from "./Bots.tsx";
+import { BotSettings, BotsBoard, BotsSide, BotTiles, companiesOf, unitsOf, HireBot, TEMPLATES, type BotTemplate, type BuildExtra, type Hire } from "./Bots.tsx";
 import { builderPrompt, hirePrompt } from "./botdir.ts";
 import { parseRoute, routeHash, sameRoute, type Route } from "./route.ts";
 import { BrowserNotify, LinkWhere, NameField, Settings, SetGroup, SetRow, SetSwitch, SetTitle, type SettingsId, type SettingsSection } from "./Settings.tsx";
@@ -1646,9 +1647,12 @@ export function App() {
     openBot(t.id);
   };
   // Hire a Bot in words (the default): the new task's agent drafts the Bot, makes the task a Bot and sets it up.
-  const buildBot = async (want: string, start?: BotTemplate) => {
+  // Its files are listed under the first message; a voice message's transcript comes at its end (like a new task's).
+  const buildBot = async (want: string, start: BotTemplate | undefined, extra: BuildExtra) => {
     const id = newTaskId();
-    const t = await api.create({ id, prompt: builderPrompt(id, want, companiesOf(myBots), start, unitsOf(myBots)), cwd: "~", model: "auto", provider: "auto" });
+    const voice = extra.rec ? (await api.voice(extra.rec.wav)).id : undefined;
+    const prompt = await extra.compose(builderPrompt(id, want, companiesOf(myBots), start, unitsOf(myBots), !!voice));
+    const t = await api.create({ id, prompt, cwd: "~", model: "auto", provider: "auto", ...(voice ? { voice } : {}) });
     go({ page: "home" }, true);
     flash("Your Bot is setting itself up: it picks its name and face and asks only what it can't find out.");
     openBot(t.id);
@@ -2830,6 +2834,15 @@ export function App() {
         run: () => setPairOpen(true),
       },
       {
+        id: "mesh",
+        label: "Add a device to the Taskdesk network…",
+        group: "Taskdesk",
+        keys: undefined,
+        when: !!caps.mesh,
+        hint: "This server's own network: your computers and phones reach it without Tailscale (Settings › Taskdesk network, C or P there)",
+        run: () => setSettings("network"),
+      },
+      {
         id: "whatsapp",
         label: wa?.linked ? "WhatsApp…" : "Add WhatsApp…",
         group: "Taskdesk",
@@ -3380,6 +3393,7 @@ export function App() {
     ...(server ? [{ id: "passwords" as const, label: "Passwords", group: "Access" }] : []),
     ...(server ? [{ id: "mac" as const, label: "Your computer", group: "Devices", keys: "⇧D", state: macPage?.side === "server" && macPage.pending ? "Wants to connect" : macState, warn: macPage?.side === "server" && !!macPage.pending }] : []),
     ...(has("iphone", caps) ? [{ id: "phone" as const, label: "Phone app", group: "Devices", keys: "⇧I" }] : []),
+    ...(caps.mesh ? [{ id: "network" as const, label: "Taskdesk network", group: "Devices" }] : []),
     ...(waOn ? [{ id: "whatsapp" as const, label: "WhatsApp", group: "Devices", keys: "⇧H", state: wa ? waStateText(wa).text : undefined, warn: !!wa?.linked && wa.state !== "connected" && wa.state !== "connecting" }] : []),
     ...(has("browser", caps) ? [{ id: "browser" as const, label: server ? "Server browser" : "Taskdesk Chrome", group: "Devices", keys: "⇧B" }] : []),
   ];
@@ -3586,6 +3600,8 @@ export function App() {
         return <PasswordsPage flash={flash} onBrowser={() => (closeSettings(), setBrowserOpen({}))} />;
       case "mac":
         return <MacDialog onClose={closeSettings} />;
+      case "network":
+        return <NetworkPage flash={flash} />;
       case "phone":
         return (
           <>
@@ -3886,7 +3902,7 @@ export function App() {
                     <span className="srow-title">
                       {t.bot && <span className="srow-face" aria-hidden="true">{face || "🤖"}</span>}
                       {isPriority(t, now) && (
-                        <span className="srow-prio" title={`Priority${priorityLeft(t, now) ? `, ${priorityLeft(t, now)} left` : ""} · ! to change`} aria-label="Priority">
+                        <span className="srow-prio" title={`Priority${priorityLeft(t, now) ? `, ${priorityLeft(t, now)} left` : ""} · ⇧J to change`} aria-label="Priority">
                           ⚡
                         </span>
                       )}
