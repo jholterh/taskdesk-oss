@@ -73,13 +73,16 @@ import { SetupRail, useSetupChecklist } from "./SetupChecklist.tsx";
 import { PasswordsPage } from "./Passwords.tsx";
 import { SETUP_ITEMS_EVENT, progress, showSetup } from "./setupItems.ts";
 import { connectPrompt } from "./connectorCatalog.ts";
-import { NEW_TODO, TODOS_EVENT, TodosPage, YourTodos } from "./Todos.tsx";
+import { NEW_TODO, TODOS_EVENT, YourTodos } from "./Todos.tsx";
+import { IssuesPage } from "./Issues.tsx";
 import { LaterPage, WorkflowsPage } from "./TaskPages.tsx";
 import { withFace } from "./botface.ts";
 import { WORK_EVENT, type WorkEvent, type WorkTab } from "./WorkList.tsx";
-import { BotSettings, BotsBoard, BotsSide, BotTiles, companiesOf, unitsOf, HireBot, TEMPLATES, type BotTemplate, type BuildExtra, type Hire } from "./Bots.tsx";
-import { builderPrompt, hirePrompt } from "./botdir.ts";
+import { BotSettings, BotsBoard, BotsSide, BotTiles, companiesOf, unitsOf, TEMPLATES, type BotTemplate } from "./Bots.tsx";
+import { HireBot, type BuildExtra } from "./HireBot.tsx";
+import { builderPrompt } from "./botdir.ts";
 import { parseRoute, routeHash, sameRoute, type Route } from "./route.ts";
+import { catalogEntries, searchSettings, settingsRows } from "./settingssearch.ts";
 import { BrowserNotify, LinkWhere, NameField, Settings, SetGroup, SetRow, SetSwitch, SetTitle, type SettingsId, type SettingsSection } from "./Settings.tsx";
 import { patches, TaskActions, useOptimisticEvents, useOptimisticTasks } from "./optimistic.ts";
 import { upNext } from "./inbox.ts";
@@ -234,6 +237,7 @@ export function App() {
     return TABS.some((t) => t.id === v) ? (v as View) : "input";
   });
   const [palette, setPalette] = useState(false);
+  const [settingJump, setSettingJump] = useState<{ find: string; at: number } | null>(null);
   const [remind, setRemind] = useState(false);
   const [account, setAccount] = useState<AccountInfo | null>(null);
   // Views depend on the clock (a reminder ends, a run is due): look again every 30 s.
@@ -1640,6 +1644,11 @@ export function App() {
     setCreating(false);
     setBotsBoard(true);
   };
+  const [groupNames, setGroupNames] = useState<string[]>([]);
+  useEffect(() => {
+    if (!hire && !botEdit) return;
+    api.issues().then((d) => setGroupNames(d.groups.map((g) => g.name)), () => {});
+  }, [hire, botEdit]);
   const showTodos = () => {
     (document.activeElement as HTMLElement | null)?.blur?.();
     setCreating(false);
@@ -1654,21 +1663,13 @@ export function App() {
     setSelected(id);
     setPhoneChat(true);
   };
-  const hireBot = async (h: Hire) => {
-    const id = newTaskId();
-    const t = await api.create({ id, prompt: hirePrompt(id, h.name, h.job, h.wake), cwd: h.cwd || "~", model: "auto", provider: "auto" });
-    await api.setBot(t.id, { name: h.name, face: h.face, job: h.job, ...(h.company ? { company: h.company } : {}), ...(h.unit ? { unit: h.unit } : {}), budget: h.budget, level: h.level });
-    go({ page: "home" }, true);
-    flash(`${h.face} ${h.name} is setting itself up.`);
-    openBot(t.id);
-  };
-  // Hire a Bot in words (the default): the new task's agent drafts the Bot, makes the task a Bot and sets it up.
+  // Hire a Bot: the new task's agent drafts what the person left open, makes the task a Bot and sets it up.
   // Its files are listed under the first message; a voice message's transcript comes at its end (like a new task's).
   const buildBot = async (want: string, start: BotTemplate | undefined, extra: BuildExtra) => {
     const id = newTaskId();
     const voice = extra.rec ? (await api.voice(extra.rec.wav)).id : undefined;
-    const prompt = await extra.compose(builderPrompt(id, want, companiesOf(myBots), start, unitsOf(myBots), !!voice));
-    const t = await api.create({ id, prompt, cwd: "~", model: "auto", provider: "auto", ...(voice ? { voice } : {}) });
+    const prompt = await extra.compose(builderPrompt(id, want, companiesOf(myBots), start, unitsOf(myBots), !!voice, extra.chosen));
+    const t = await api.create({ id, prompt, cwd: extra.cwd || "~", model: "auto", provider: "auto", ...(voice ? { voice } : {}) });
     go({ page: "home" }, true);
     flash("Your Bot is setting itself up: it picks its name and face and asks only what it can't find out.");
     openBot(t.id);
@@ -2243,14 +2244,14 @@ export function App() {
       },
       {
         id: "todos",
-        label: "To-dos",
+        label: "Issues (board and list)",
         group: "Tasks",
         keys: "G T",
         run: () => showTodos(),
       },
       {
         id: "new-todo",
-        label: "New to-do",
+        label: "New issue",
         group: "Tasks",
         keys: "⇧T",
         run: () => window.dispatchEvent(new Event(NEW_TODO)),
@@ -3679,6 +3680,8 @@ export function App() {
   })();
   // A page with an address (#/bots/new, #/bots/<id>) takes the main column's place (web/Page.tsx).
   const botEditTask = botEdit ? tasks.find((t) => t.id === botEdit && t.bot) : undefined;
+  // A Bot's company is an issue group (one list for both): the suggestions are both.
+  const companyChoices = [...new Set([...companiesOf(myBots), ...groupNames])].sort((a, b) => a.localeCompare(b));
   // The to-dos (web/Todos.tsx): the sidebar's row and the page share these.
   const todoProps = {
     tasks: tasks.filter((t) => (t.openTodos?.length || t.doneTodos?.length) && (!mp || isMine(t))),
@@ -3713,11 +3716,11 @@ export function App() {
     },
   };
   const pageView = hire ? (
-    <HireBot key={hire.start?.id ?? "new"} start={hire.start} companies={companiesOf(myBots)} units={unitsOf(myBots)} onClose={() => setHire(null)} onHire={hireBot} onBuild={buildBot} />
+    <HireBot key={hire.start?.id ?? "new"} start={hire.start} companies={companyChoices} units={unitsOf(myBots)} onClose={() => setHire(null)} onBuild={buildBot} />
   ) : botEditTask ? (
-    <BotSettings key={botEditTask.id} task={botEditTask} companies={companiesOf(myBots)} units={unitsOf(myBots)} onClose={() => setBotEdit(null)} flash={flash} />
+    <BotSettings key={botEditTask.id} task={botEditTask} companies={companyChoices} units={unitsOf(myBots)} onClose={() => setBotEdit(null)} flash={flash} />
   ) : todosPage && !(phone && phoneTab === "todos") ? (
-    <TodosPage {...todoProps} onBack={() => closePage("todos")} />
+    <IssuesPage tasks={tasks} cardTasks={todoProps.tasks.filter((t) => t.openTodos?.length)} multi={mp} onOpenTask={todoProps.onOpen} onTick={todoProps.onTick} flash={flash} onBack={() => closePage("todos")} />
   ) : laterPage ? (
     <LaterPage {...taskPageProps} tasks={byTab.reminders} onBack={() => closePage("later")} onBackNow={(t) => {
       mutate(t.id, patches.unremind(), () => api.action(t.id, "unremind")).then(() => flash(`Back in Needs you: ${t.title}`), (e) => flash((e as Error).message));
@@ -3725,8 +3728,21 @@ export function App() {
   ) : flowsPage ? (
     <WorkflowsPage {...taskPageProps} tasks={flowTasks} onBack={() => closePage("workflows")} />
   ) : null;
+  const searchCtx = { server, mp, electron: inElectron };
+  // ⌘K finds settings rows too (web/settingssearch.ts): typed only, below the commands.
+  const settingRows = settingsRows(settingsSections, searchCtx, catalogEntries(mp));
+  const settingCommands = (q: string): PaletteCommand[] =>
+    searchSettings(q, settingRows, 8).map((h) => ({ id: `setting:${h.key}`, label: h.isSection ? `${h.label} settings` : h.label, group: "Settings", hint: [h.sectionLabel, h.group].filter((x) => x && x !== h.label).join(" › ") }));
+  const runPalette = (id: string) => {
+    if (!id.startsWith("setting:")) return runCmd(id);
+    const h = settingRows.find((r) => `setting:${r.key}` === id);
+    if (!h) return;
+    setCreating(false);
+    setSettings(h.section);
+    setSettingJump(h.isSection ? null : { find: h.find, at: Date.now() });
+  };
   const settingsScreen = (
-    <Settings sections={settingsSections} section={settingsId} onSection={setSettings} onClose={closeSettings}>
+    <Settings sections={settingsSections} section={settingsId} onSection={setSettings} onClose={closeSettings} ctx={searchCtx} jump={settingJump}>
       {settingsPane}
     </Settings>
   );
@@ -4441,7 +4457,8 @@ export function App() {
       {palette && (
         <CommandPalette
           commands={commands}
-          onRun={runCmd}
+          extra={settingCommands}
+          onRun={runPalette}
           onClose={() => setPalette(false)}
         />
       )}

@@ -38,8 +38,8 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
     ['#Tasks', ''],
     ['C   or   ⌘N', 'New task'],
     ['/', 'Search'],
-    ['G T', 'To-dos'],
-    ['⇧T', 'New to-do'],
+    ['G T', 'Issues: board and list'],
+    ['⇧T', 'New issue'],
     ['⌘K', 'All commands'],
     ['G I   or   ⌘1', 'Needs you'],
     ['G W   or   ⌘2', 'Working'],
@@ -47,6 +47,13 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
     ['G R   or   ⌘4', 'Later'],
     ['G F   or   ⌘5', 'Workflows'],
     ['J / K   or   ↓ / ↑', 'Next / previous task'],
+    ['#Issues page', ''],
+    ['C', 'New issue: ↵ backlog, ⇧↵ I do it, ⌘↵ an agent starts'],
+    ['J / K, ↵', 'Move, open the details'],
+    ['S / P', 'Next status / priority'],
+    ['A / M / X', 'Start with an agent / I do it / done'],
+    ['⌫, then Z', 'Delete, undo'],
+    ['V', 'Board or list'],
     ...(caps.bots ? ([['#Bots', ''], ['G B', 'All Bots'], ['⇧N', 'Hire a Bot'], ['⇧G  (on a Bot)', 'Bot settings: name, job, budget, level'], ['⇧E  (on a Bot)', 'Add work to its work list']] as [string, string][]) : []),
     ['#New task', ''],
     ['↵', 'Start'],
@@ -95,6 +102,7 @@ export function Help({ onClose, server = false, caps: given, whatsapp = false }:
     ['⌘\\', 'Details panel'],
     ['#Taskdesk', ''],
     ['⌘,', 'Settings'],
+    ['⌘F', 'Search all settings (in Settings; / too)'],
     ...(isMultiplayer()
       ? ([
           ['O', 'Mine / Everyone'],
@@ -896,7 +904,7 @@ function score(cmd: PaletteCommand, q: string): number {
   return label.startsWith(words[0]) ? 3 : label.split(/\s+/).some((w) => w.startsWith(words[0])) ? 2 : 1;
 }
 
-export function CommandPalette({ commands, onRun, onClose }: { commands: PaletteCommand[]; onRun: (id: string) => void; onClose: () => void }) {
+export function CommandPalette({ commands, extra, onRun, onClose }: { commands: PaletteCommand[]; extra?: (q: string) => PaletteCommand[]; onRun: (id: string) => void; onClose: () => void }) {
   const [q, setQ] = useState('');
   const [active, setActive] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
@@ -906,8 +914,10 @@ export function CommandPalette({ commands, onRun, onClose }: { commands: Palette
     const order = [...new Set(commands.map((c) => c.group))];
     if (q.trim()) hits.sort((a, b) => b.s - a.s || a.i - b.i);
     else hits.sort((a, b) => order.indexOf(a.c.group) - order.indexOf(b.c.group) || a.i - b.i);
-    return hits.map((x) => x.c);
-  }, [commands, q]);
+    // Typed: the settings that fit come after the commands (Settings › … in the hint), never twice the same label.
+    const more = q.trim() && extra ? extra(q.trim()).filter((m) => !hits.some((x) => norm(x.c.label) === norm(m.label))) : [];
+    return [...hits.map((x) => x.c), ...more];
+  }, [commands, extra, q]);
   useEffect(() => setActive(0), [q]);
   useEffect(() => {
     listRef.current?.querySelector('.pal-row.on')?.scrollIntoView({ block: 'nearest' });
@@ -943,14 +953,15 @@ export function CommandPalette({ commands, onRun, onClose }: { commands: Palette
         <div className="pick-list pal-list" ref={listRef}>
           {shown.length === 0 && <div className="pal-empty">No command matches.</div>}
           {shown.map((c, i) => {
-            const head = !q.trim() && c.group !== lastGroup ? c.group : null;
+            // Typed: one head above the settings found (they follow the commands).
+            const head = c.group !== lastGroup && (!q.trim() || c.id.startsWith('setting:')) ? c.group : null;
             lastGroup = c.group;
             return (
               <div key={c.id}>
                 {head && <div className="pal-group">{head}</div>}
                 <button type="button" className={`pal-row ${i === active ? 'on' : ''}`} onMouseMove={() => setActive(i)} onClick={() => run(c)}>
                   <span className="pal-label">{c.label}</span>
-                  {c.hint && i === active && <span className="pal-hint">{keyText(c.hint)}</span>}
+                  {c.hint && (i === active || c.id.startsWith('setting:')) && <span className="pal-hint">{keyText(c.hint)}</span>}
                   {c.keys && (
                     <span className="pal-keys">
                       {c.keys.split(', ').map((group, g) => (

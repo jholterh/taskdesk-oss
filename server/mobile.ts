@@ -24,7 +24,7 @@ import { accountsOf, addAccount, approve, deny, end, fail as failGrant, grantsOf
 import { readableConnectorError } from './vaulterrors.ts';
 import { kitJson, kitText } from './kit.ts';
 import { isSealed } from './sealed.ts';
-import { deleteItem, itemView, phoneVaultsOf, putSealedItem, resealForPhone, restoreItem, setLevel } from './pwstore.ts';
+import { deleteItem, isOwnVault, itemView, phoneVaultsOf, putSealedItem, resealForPhone, restoreItem, setLevel } from './pwstore.ts';
 import { failLogin, retryLogin, approveLogin, checkFreeToken, checkOneVault, phoneKeyOf, slugOf, vaultsOf, denyLogin, endLogin, macKeyOf, notePairing, phoneView, putVault, removeMacKey, removeVault, setMacKey, setPhoneKey, setPhoneList, setPhoneToken, vaultInfo } from './sitelogins.ts';
 import { dismissAllOnMac } from './loginsonmac.ts';
 import { approveSms, denySms, smsView } from './smscode.ts';
@@ -414,6 +414,7 @@ export async function vaultRoute(ctx: Ctx, req: http.IncomingMessage, res: http.
         if (body.tier !== 'free' && body.tier !== 'item') throw new Error('tier must be "free" or "item".');
         // An add, never a replacement: a vault of that name goes first (swipe to remove).
         if (vaultsOf(person).some((v) => v.slug === slugOf(String(body.name ?? '')))) throw new Error(`${String(body.name)} is set up already: remove it first.`);
+        if (isOwnVault(person, slugOf(String(body.name ?? '').trim()))) return json(res, 409, { error: 'A Taskdesk vault already has that name. Pick another name.' });
         // The phone's copy first (it must fit this phone's key), so a refused copy leaves nothing behind.
         const k = phoneKeyOf(person);
         if (!k || !isSealed(body.sealed, k.publicKey)) throw new Error('The sealed token does not fit this phone\'s key.');
@@ -427,7 +428,11 @@ export async function vaultRoute(ctx: Ctx, req: http.IncomingMessage, res: http.
         }
         return json(res, 200, { vault: vaultInfo(setPhoneToken(person, { name: body.name, account: body.account, sealed: body.sealed })) });
       }
-      if (parts.length === 4 && parts[3] === 'remove') return json(res, 200, { ok: removeVault(person, body.vault) });
+      // A Taskdesk vault goes with the vault itself (Settings › Passwords), never as a website-logins entry.
+      if (parts.length === 4 && parts[3] === 'remove') {
+        if (isOwnVault(person, body.vault)) return json(res, 400, { error: 'Delete this vault in Settings › Passwords.' });
+        return json(res, 200, { ok: removeVault(person, body.vault) });
+      }
       if (parts.length === 5 && parts[4] === 'approve') return json(res, 200, { grant: await approveOnPhone(person, parts[3], body as Record<string, unknown>) });
       if (parts.length === 5 && parts[4] === 'deny') return json(res, 200, { grant: denyLogin(person, parts[3]) });
       // Face ID passed but the phone could not do it (1Password, the network, the app): ended with why, never denied.

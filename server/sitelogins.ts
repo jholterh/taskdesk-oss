@@ -449,6 +449,10 @@ function cleanIndex(list: unknown[], tier: Tier): ItemMeta[] {
 
 /** The Mac's sync of its item vaults (itemsonmac.ts, over the Mac channel): per vault the list (no secrets). `full`:
  *  the list is the whole vault. A vault the Mac no longer syncs stays until it is removed. Secrets never come here. */
+/** A Taskdesk vault of that name (pwstore.ts keeps it in <data>/passwords/<person>/<slug>.json); read here by its file,
+ *  since pwstore imports this module. */
+const ownVaultFile = (person: string, slug: string) => fs.existsSync(path.join(DATA_DIR, 'passwords', person || '_single', `${slug}.json`));
+
 export function syncItemVaults(person: string, input: unknown): { vaults: number } {
   const c = cfgOf(person);
   const list = Array.isArray(input) ? input.slice(0, 20) : [];
@@ -459,6 +463,7 @@ export function syncItemVaults(person: string, input: unknown): { vaults: number
     if (!name || name.length > 100 || !SLUG.test(slug)) continue;
     let v = c.vaults.find((x) => x.slug === slug);
     if (v && v.tier !== 'item') continue; // a free or token vault of the same name stays as it is
+    if (!v && ownVaultFile(person, slug)) continue; // a Taskdesk vault (pwstore.ts) has that name: it stays the one agents change
     if (!v) {
       v = { slug, name, account: String(r.account ?? '').slice(0, 200), tier: 'item', addedAt: Date.now() };
       c.vaults.push(v);
@@ -1264,7 +1269,7 @@ export function overview(person: string) {
 }
 
 /** One vault for an answer (no token). */
-export const vaultInfo = (v: VaultCfg) => ({ slug: v.slug, name: v.name, account: v.account, tier: v.tier, items: v.index?.length ?? null, indexedAt: v.indexedAt ?? null });
+export const vaultInfo = (v: VaultCfg) => ({ slug: v.slug, name: v.name, account: v.account, tier: v.tier, manager: v.manager ?? 'onepassword', items: v.index?.length ?? null, indexedAt: v.indexedAt ?? null });
 
 /** For the phone: the same, the requests with what the phone needs to open their tokens (the sealed boxes). */
 export function phoneView(person: string) {
