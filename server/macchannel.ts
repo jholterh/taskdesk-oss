@@ -32,6 +32,7 @@ import { type MacAction, actionLabel } from './macactions.ts';
 import type { RelayRequest } from './passkey.ts';
 import { type GuardScope, scopeOf } from './macguardsig.ts';
 import { getSettings, saveSettings, userName } from './settings.ts';
+import { loginForMac, macAccountReport } from './accounts.ts';
 
 const FILE = path.join(DATA_DIR, 'mac.json');
 const LOG = path.join(DATA_DIR, 'mac-log.jsonl');
@@ -382,7 +383,7 @@ export function resolveMac(person: string | null, target?: string | null): Resol
   const list = pairedList(d, key);
   const pid = primaryIdOf(d, key);
   const map = conns.get(key);
-  if (!list.length) return { ok: false, error: 'No Mac is paired.' };
+  if (!list.length) return { ok: false, error: 'No computer is paired.' };
   const view = (m: PairedMac) => {
     const c = map?.get(m.id);
     const online = !!c?.ready;
@@ -406,8 +407,8 @@ export function resolveMac(person: string | null, target?: string | null): Resol
     const v = view(m);
     return `${v.name} (id: ${v.id}, ${v.online ? 'online' : 'offline'}${v.primary ? ', default' : ''})`;
   });
-  if (sub.length > 1) return { ok: false, error: `"${target}" matches several Macs: ${sub.map((m) => `${view(m).name} (${m.id})`).join(', ')}. Pass a more specific name or id.` };
-  return { ok: false, error: `No paired Mac matches "${target}". Paired Macs: ${names.join(', ')}.` };
+  if (sub.length > 1) return { ok: false, error: `"${target}" matches several computers: ${sub.map((m) => `${view(m).name} (${m.id})`).join(', ')}. Pass a more specific name or id.` };
+  return { ok: false, error: `No paired computer matches "${target}". Paired computers: ${names.join(', ')}.` };
 }
 
 const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
@@ -542,6 +543,8 @@ function attach(ws: WebSocket, person: string | null, node: MacNode) {
   const key = keyOf(person);
   const jk = jobKey(key, node.id);
   const conn: Conn = { ws, person, node, host: node.name, version: '', agent: null, ready: false, procs: new Map(), since: Date.now(), info: { caps: [], home: null } };
+  /** Claude accounts this connection was given for private sessions (claude-login): only reports about these count. */
+  const given = new Set<string>();
   const send = (m: unknown) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(m));
   // Heartbeat: a Mac that went to sleep or lost its network leaves this socket open with nobody behind it (no close
   // ever comes). The Mac pings every 30 s (macagent.ts) and sends stats every minute; nothing from it for SILENT_MS
@@ -623,6 +626,26 @@ function attach(ws: WebSocket, person: string | null, node: MacNode) {
         console.log(`[mac] ${node.name} asks to be paired${person ? ` (${person})` : ''}`);
         changed(person);
       }
+      return;
+    }
+    // Private sessions on this Mac (privatelogin.ts) run on the person's Claude accounts of this server: one login per
+    // turn, picked like for their tasks here. A limit or a problem comes back and keeps that account out of this
+    // person's private picks; only accounts given to this connection count (`given`), and nothing else changes.
+    if (m.t === 'claude-login' && typeof m.id === 'string' && conn.ready) {
+      const id = m.id;
+      void loginForMac(conn.person)
+        .catch(() => null)
+        .then((l) => {
+          if (l) given.add(l.account);
+          send({ t: 'answer', id, ...(l ?? {}) });
+        });
+      return;
+    }
+    if (m.t === 'claude-account' && conn.ready) {
+      const r = m as { account?: unknown; resetsAt?: unknown; kind?: unknown };
+      if (typeof r.account !== 'string' || !given.has(r.account)) return;
+      if (r.kind === 'limit') macAccountReport(conn.person, r.account, { limit: { resetsAt: typeof r.resetsAt === 'number' ? r.resetsAt : null } });
+      else if (r.kind === 'problem') macAccountReport(conn.person, r.account, { problem: true });
       return;
     }
     if (m.t === 'guard-local' && conn.ready) {
@@ -1162,6 +1185,14 @@ export async function passkeyOnMac(person: string | null, req: RelayRequest, tim
 
 type AskEv = Extract<ReturnType<typeof getEvents>[number], { kind: 'ask' }>;
 export type MacState = Record<number, { state: 'queued' | 'running'; by: string }>;
+
+/** A card whose command waits for the person's computer (approved, queued until it is back, or running there): it stays
+ *  open next to a newer card, since closing it would drop the job that run_on_mac promised to run (runQueued). */
+export function waitsForComputer(e: { kind: string; commands?: { where?: string }[] }): boolean {
+  if (e.kind !== 'ask') return false;
+  const state = (e as { mac?: MacState }).mac ?? {};
+  return Object.entries(state).some(([i, s]) => (s.state === 'queued' || s.state === 'running') && e.commands?.[Number(i)]?.where === 'mac');
+}
 
 function findAsk(taskId: string, askId: string): AskEv | undefined {
   return getEvents(taskId).find((e): e is AskEv => e.kind === 'ask' && e.id === askId);

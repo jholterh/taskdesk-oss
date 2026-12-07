@@ -1,6 +1,6 @@
 // The conversation of one task, laid out like Claude Code desktop.
 import { withFace } from "./botface.ts";
-import { deferSend, RefChips, useAttachments } from "./Attach.tsx";
+import { deferSend, keptKey, RefChips, useAttachments } from "./Attach.tsx";
 import { deleteRef, dropRef, insertRef, parseFileLine, refParts } from "./imagerefs.ts";
 import { useVoice, VoiceBar, VoiceHead, VoiceMic, isVoiceKey } from "./Voice.tsx";
 import type { Recording } from "./voice.ts";
@@ -35,6 +35,8 @@ import { archiveLabel } from "./view.ts";
 import { OpenCards } from "./Dock.tsx";
 import { closeAnswered } from "./approval.ts";
 import { ChatFind } from "./ChatFind.tsx";
+import { planOf, showPlan } from "./plan.ts";
+import { StepStrip } from "./Steps.tsx";
 import { OPEN_FIND } from "./find.ts";
 import { DROP_QUOTE, QUOTE_MSG, excerptOf, sourceOf, splitQuote, whoOf, withQuote, type Quote } from "./quote.ts";
 
@@ -341,13 +343,32 @@ function withRefChips(body: string, refs: Map<number, string>) {
     .join("");
 }
 
-/** A quoted earlier message (quote.ts): whose and its first lines, with a bar on the left, like WhatsApp's reply. */
-export function QuoteBlock({ quote, onClick, onRemove }: { quote: Quote; onClick?: () => void; onRemove?: () => void }) {
+/** A quoted earlier message (quote.ts): whose and its first lines, with a bar on the left, like WhatsApp's reply.
+ *  `source` is the quoted message's whole text: its attached images show as a thumbnail on the right, and each
+ *  "[image #n]" of the excerpt reads "Image n" with an image icon instead of the raw label. */
+export function QuoteBlock({ quote, source, onClick, onRemove }: { quote: Quote; source?: string; onClick?: () => void; onRemove?: () => void }) {
   const who = quote.who === "the agent's message" ? "Agent" : quote.who === "my message" ? "You" : quote.who.replace(/'s message$/, "");
+  const { files, refs } = splitAttachments(source ?? "");
+  const images = files.filter((f) => /\.(png|jpe?g|gif|webp)$/i.test(f));
+  const parts = refParts(quote.excerpt);
+  // The thumbnail: the first image the excerpt names, else the message's first image.
+  const named = parts.flatMap((p) => (typeof p === "string" ? [] : [refs.get(p.n)])).find((f): f is string => !!f && images.includes(f));
+  const thumb = named ?? images[0];
   const inner = (
     <>
       <span className="quote-who">{who}</span>
-      <span className="quote-text">{quote.excerpt}</span>
+      <span className="quote-text">
+        {parts.map((p, i) =>
+          typeof p === "string" ? (
+            p
+          ) : (
+            <span key={i} className="quote-img">
+              <I.image size={13} />
+              Image {p.n}
+            </span>
+          ),
+        )}
+      </span>
     </>
   );
   return (
@@ -359,6 +380,12 @@ export function QuoteBlock({ quote, onClick, onRemove }: { quote: Quote; onClick
       ) : (
         <div className="quote-main">{inner}</div>
       )}
+      {thumb && (
+        <span className="quote-thumb">
+          <img src={mediaSrc(thumb)} alt="" />
+          {images.length > 1 && <span className="quote-more">+{images.length - 1}</span>}
+        </span>
+      )}
       {onRemove && (
         <button type="button" className="icon-btn sm quote-x" onClick={onRemove} data-tip="Remove the quote · esc" aria-label="Remove the quote">
           <I.close />
@@ -369,7 +396,7 @@ export function QuoteBlock({ quote, onClick, onRemove }: { quote: Quote; onClick
 }
 
 /** The person's message: the text, then attached images and videos as previews, other files as names. */
-function UserMsg({ text, author, label, voice, children, onQuote }: { text: string; author?: string; label?: string; voice?: VoiceMeta; children?: ReactNode; onQuote?: (q: Quote) => void }) {
+function UserMsg({ text, author, label, voice, children, onQuote, quoteSource }: { text: string; author?: string; label?: string; voice?: VoiceMeta; children?: ReactNode; onQuote?: (q: Quote) => void; quoteSource?: (q: Quote) => string | undefined }) {
   const { body: whole, files, refs } = splitAttachments(text);
   // A reply to an earlier message (quote.ts): the quote shows as a block above the text; a click jumps to that message.
   const { quote, body: rest } = splitQuote(whole);
@@ -397,7 +424,7 @@ function UserMsg({ text, author, label, voice, children, onQuote }: { text: stri
         <div className="msg-author">{label}</div>
       )}
       {voice && <VoiceHead voice={voice} />}
-      {quote && <QuoteBlock quote={quote} onClick={onQuote ? () => onQuote(quote) : undefined} />}
+      {quote && <QuoteBlock quote={quote} source={quoteSource?.(quote)} onClick={onQuote ? () => onQuote(quote) : undefined} />}
       {body && (
         <div className="msg-body" onClick={openRef}>
           <Md text={withRefChips(body, refs)} />
@@ -1055,90 +1082,6 @@ function OrchestratorNote({ ev }: { ev: Ev<"orchestrator"> }) {
   );
 }
 
-type Todo = {
-  content: string;
-  status: "pending" | "in_progress" | "completed";
-  activeForm?: string;
-};
-
-/** The agent's current plan: from TodoWrite (older CLIs) or TaskCreate/TaskUpdate (newer ones). */
-function planOf(events: ChatEvent[]): Todo[] | null {
-  let plan: (Todo & { id: string })[] | null = null;
-  for (const ev of events) {
-    if (ev.kind !== "tool") continue;
-    let input: Record<string, unknown>;
-    try {
-      input = JSON.parse(ev.input);
-    } catch {
-      continue;
-    }
-    if (ev.name === "TodoWrite" && Array.isArray(input.todos)) {
-      plan = (input.todos as Todo[]).map((t, i) => ({
-        ...t,
-        id: String(i + 1),
-      }));
-    } else if (ev.name === "TaskCreate") {
-      plan ??= [];
-      const id = ev.result?.match(/#(\d+)/)?.[1] ?? String(plan.length + 1);
-      plan.push({
-        id,
-        content: String(input.subject ?? input.description ?? ""),
-        activeForm: input.activeForm as string | undefined,
-        status: "pending",
-      });
-    } else if (ev.name === "TaskUpdate" && plan) {
-      const t = plan.find((p) => p.id === String(input.taskId));
-      if (!t) continue;
-      if (input.status === "deleted") plan = plan.filter((p) => p !== t);
-      else if (typeof input.status === "string")
-        t.status = input.status as Todo["status"];
-      if (typeof input.subject === "string") t.content = input.subject;
-    }
-  }
-  return plan && plan.length ? plan : null;
-}
-
-function PlanCard({ todos }: { todos: Todo[] }) {
-  const [open, setOpen] = useState(true);
-  const done = todos.filter((t) => t.status === "completed").length;
-  return (
-    <div className="plan">
-      <button
-        type="button"
-        className="plan-head"
-        onClick={() => setOpen(!open)}
-      >
-        <span>Plan</span>
-        <span className="muted">
-          {done}/{todos.length}
-        </span>
-        <span className={`chev ${open ? "down" : ""}`}>
-          <I.chevron />
-        </span>
-      </button>
-      {open && (
-        <ul>
-          {todos.map((t, i) => (
-            <li key={i} className={t.status}>
-              <span className="todo-mark">
-                {t.status === "completed" ? (
-                  <I.check />
-                ) : t.status === "in_progress" ? (
-                  <span className="spin sm" />
-                ) : null}
-              </span>
-              {t.status === "in_progress" && t.activeForm
-                ? t.activeForm
-                : t.content}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-
 // --- Copy, rewind, fork, cancel (like Claude Code desktop) -------------------------------------------------------------
 
 const flashNote = (text: string) => window.dispatchEvent(new CustomEvent("taskdesk:flash", { detail: text }));
@@ -1580,7 +1523,7 @@ export function Chat(props: {
     () => [...(events ?? [])].reverse().find((e) => e.kind === "done")?.id,
     [events],
   );
-  const todos = useMemo(() => planOf(events ?? []), [events]);
+  const steps = useMemo(() => planOf(events ?? []), [events]);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -1673,7 +1616,7 @@ export function Chat(props: {
       });
     },
     onImageRemoved: (n) => setDraft((cur) => dropRef(cur, n)),
-  });
+  }, keptKey(task.id));
   // Dropped or pasted files need the reply box, so it opens for them.
   useEffect(() => {
     if (files.items.length && !composing) onOpenComposer();
@@ -1891,6 +1834,7 @@ export function Chat(props: {
         <div key={ev.id} className="msg-row user" data-ev={ev.id}>
         <UserMsg
           onQuote={jumpToQuote}
+          quoteSource={(q) => sourceOf(quotable, q)?.text}
           text={ev.explain ? explainText(ev.text) : ev.text}
           voice={ev.voice}
           author={isMultiplayer() && ev.by === "person" ? authorOf(ev, task) : undefined}
@@ -2290,14 +2234,13 @@ export function Chat(props: {
       </div>
       <div className="chat-foot">
       <div className="chat-foot-main">
-        {todos && todos.some((t) => t.status !== "completed") && (
-          <PlanCard todos={todos} />
-        )}
+        {showPlan(steps) && <StepStrip key={task.id} plan={steps} />}
         {composing && (
           <div className="composer">
             {quote && (
               <QuoteBlock
                 quote={quote}
+                source={quotable.find((e) => e.id === quote.id)?.text}
                 onClick={() => scrollToEvent(quote.id) || flashNote("That message is no longer in this chat")}
                 onRemove={() => {
                   setQuote(null);
@@ -2470,7 +2413,7 @@ function StatusBadge({ task }: { task: Task }) {
           : task.pending === "done"
             ? ["Done", "muted"]
             : task.pending === "error" || task.pending === "limit"
-              ? [task.pending === "error" ? "Error" : "Usage limit", "bad"]
+              ? [task.pending === "error" ? "Error" : task.limitLogin ? "Login expired" : "Usage limit", "bad"]
               : task.pending === "stopped"
                 ? ["Stopped", "muted"]
                 : ["Your turn", "strong"];

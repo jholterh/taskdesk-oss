@@ -524,7 +524,7 @@ export function register(router: Router) {
   router.add(async (ctx, req, res, url) => {
     const { parts, method } = route(req, url);
     if (parts[1] === 'tasks' && parts.length === 2) {
-      if (method === 'GET') return json(res, 200, ctx.actor.kind === 'agent' ? listTasks() : tasksFor(ctx.person));
+      if (method === 'GET') return json(res, 200, ctx.actor.kind === 'agent' ? listTasks().filter((t) => can(ctx, t, 'read')) : tasksFor(ctx.person));
       if (method === 'POST') {
         const body = await readBody(req);
         const me = ctxPerson(ctx);
@@ -877,12 +877,12 @@ export function register(router: Router) {
           const want = String(body.place ?? 'mac');
           if (ctx.person !== null && want !== 'mac' && want !== MAC_PLACE) return json(res, 400, { error: LOCAL_ONLY });
           const p = listPlaces(task.owner ?? ctx.person).find((x) => x.id === want);
-          if (!p) return json(res, 400, { error: want === MAC_PLACE ? 'No Mac is paired: open Taskdesk on the Mac and allow it (⇧D).' : `No place "${want}".` });
+          if (!p) return json(res, 400, { error: want === MAC_PLACE ? 'No computer is paired: open the desktop app on your computer and allow it (⇧D).' : `No place "${want}".` });
           if ((task.place ?? 'mac') === p.id) return json(res, 200, { ok: true, place: p.id });
           // An agent moves a task to the person's Mac only when they let their Mac run without asking (their setting,
           // never the agent's); else the owner allows it on a card. Another person's move always gets the card.
-          if (p.mac && (ctx.actor.kind === 'agent' || (isMultiplayer() && (task.owner ?? null) !== ctx.person))) {
-            const own = ctx.actor.kind === 'agent' && (ctx.person ?? null) === (task.owner ?? null);
+          if (p.mac && (ctx.actor.kind === 'agent' || !!ctx.via || (isMultiplayer() && (task.owner ?? null) !== ctx.person))) {
+            const own = (ctx.actor.kind === 'agent' || !!ctx.via) && (ctx.person ?? null) === (task.owner ?? null);
             if (!own || !macAuto(task.owner ?? null).on) {
               const r = proposeMacMove(task, p.name);
               return json(res, r.ok ? 202 : 409, { asked: r.ok, text: r.text });

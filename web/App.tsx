@@ -71,6 +71,7 @@ import { AppsBox, appsToShow } from "./AppsBox.tsx";
 import { WhatsAppPage, waStateText } from "./WhatsApp.tsx";
 import { SetupRail, useSetupChecklist } from "./SetupChecklist.tsx";
 import { PasswordsPage } from "./Passwords.tsx";
+import { vaultAction } from "./PasswordVaults.tsx";
 import { SETUP_ITEMS_EVENT, progress, showSetup } from "./setupItems.ts";
 import { connectPrompt } from "./connectorCatalog.ts";
 import { NEW_TODO, TODOS_EVENT, YourTodos } from "./Todos.tsx";
@@ -545,7 +546,7 @@ export function App() {
   /** The task the person opened the browser on (⇧B, a card): it shows there also without a tab of that task. */
   const [browserManual, setBrowserManual] = useState<string | null>(null);
   // Wide screens with a mouse dock the server browser right of the chat (like a browser's side panel);
-  // the phone, or "Expand" (⇧E), shows it full screen. Full screen is for this time only: every open starts docked
+  // the phone, or "Expand" (⇧V), shows it full screen. Full screen is for this time only: every open starts docked
   // again (a kept choice made ⇧B open full screen long after one Expand).
   const [browserDock, setBrowserDock] = useState(true);
   const dockable = useMedia("(min-width: 900px) and (pointer: fine)");
@@ -2529,7 +2530,7 @@ export function App() {
               id: "browser-dock",
               label: browserDock ? "Server browser: full screen" : "Server browser: docked",
               group: "Taskdesk",
-              keys: "⇧ E",
+              keys: "⇧ V",
               hint: "While it is open",
               run: () => {
                 setBrowserDock(!browserDock);
@@ -2573,6 +2574,20 @@ export function App() {
               label: "Passwords: your vaults, import, logins for agents…",
               group: "Taskdesk",
               run: () => setSettings("passwords"),
+            },
+            {
+              id: "vault-new",
+              label: "New vault",
+              group: "Taskdesk",
+              hint: "A vault of your own on this server (Settings › Passwords, N there)",
+              run: () => (setSettings("passwords"), vaultAction("new")),
+            },
+            {
+              id: "vault-import",
+              label: "Import passwords",
+              group: "Taskdesk",
+              hint: "An export file of another password manager (Settings › Passwords, I there)",
+              run: () => (setSettings("passwords"), vaultAction("import")),
             },
           ]
         : []),
@@ -2748,6 +2763,7 @@ export function App() {
             id: `use-mac-${m}`,
             label: `Use my computer for tasks: ${label}`,
             group: "Taskdesk",
+            keys: "⇧ D, U",
             hint,
             run: () =>
               api
@@ -2865,7 +2881,7 @@ export function App() {
         group: "Taskdesk",
         keys: undefined,
         when: !!caps.mesh,
-        hint: "This server's own network: your computers and phones reach it without Tailscale (Settings › Taskdesk network, C or P there)",
+        hint: "This server's own network: your computers and iPhones reach it without Tailscale (Settings › Taskdesk network, C or P there)",
         run: () => setSettings("network"),
       },
       {
@@ -3957,6 +3973,7 @@ export function App() {
                     pending={t.pending}
                     status={t.status}
                     view={v}
+                    loginExpired={t.limitLogin}
                   />
                   <span className="srow-text">
                     <span className="srow-title">
@@ -4031,6 +4048,16 @@ export function App() {
             })
           )}
         </div>
+        {!connected && (
+          // The service is not reachable: the same "offline" line as a phone or Mac that is away (HostLine).
+          <div className="sys-hosts">
+            <button type="button" className="sys-line sys-off" onClick={() => retryNowRef.current()} data-tip="Not reachable · click to reconnect">
+              <span className="sys-dot off" aria-label="offline" />
+              <span className="sys-host">{server ? "Server" : "Taskdesk"}</span>
+              <span className="bad">offline</span>
+            </button>
+          </div>
+        )}
         {connected && sys && (
           <SystemLine sys={sys} hosts={sidebarHosts(hosts, macPage)} fixing={fixing} onFix={fixSystem} server={server} fixTask={tasks.find((t) => t.systemFix && t.status !== "archived")} />
         )}
@@ -4477,7 +4504,7 @@ export function App() {
           onClose={() => setLinkPicker(false)}
         />
       )}
-      {reconnect && <ReconnectBanner state={reconnect} onRetry={() => retryNowRef.current()} />}
+      {reconnect && <ReconnectBanner key={reconnect.since} state={reconnect} onRetry={() => retryNowRef.current()} />}
       <StarPrompt />
       <KeyHint below={!!toast} />
       <Peek
@@ -4775,28 +4802,34 @@ function SystemLine({ sys, hosts, fixing, onFix, server = false, fixTask }: { sy
   );
 }
 
-/** Lost the service for more than 3 s: what happened, the next try and Retry now (R while it shows is the reply key, so the button has no key of its own; Enter on it works). */
+/** Lost the service for more than 3 s: a small pill at the bottom right with the next try and Reconnect (R while it
+ *  shows is the reply key, so the button has no key of its own; Enter on it works). × hides it until the next outage;
+ *  the sidebar still shows the server as offline (click it to reconnect). */
 function ReconnectBanner({ state, onRetry }: { state: { since: number; nextAt: number | null; attempt: number }; onRetry: () => void }) {
   const [now, setNow] = useState(Date.now());
+  const [hidden, setHidden] = useState(false);
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 250);
     return () => clearInterval(t);
   }, []);
-  if (now - state.since < 3000) return null;
+  if (hidden || now - state.since < 3000) return null;
   const offline = typeof navigator !== "undefined" && navigator.onLine === false;
   const left = state.nextAt ? Math.max(0, Math.ceil((state.nextAt - now) / 1000)) : 0;
   return (
     <div className={`reconnect ${offline ? "off" : ""}`} role="status" aria-live="polite">
       <span className="reconnect-orb" aria-hidden="true"><i /><i /><b /></span>
       <span className="reconnect-text">
-        <strong>{offline ? "You are offline" : "Connection to Taskdesk lost"} · view only</strong>
+        <strong>{offline ? "You are offline" : "Taskdesk offline"} · view only</strong>
         <span className="reconnect-sub">
           {offline ? "Reconnects when your network is back" : left > 0 ? `Trying again in ${left} s` : "Connecting…"}
           {state.attempt > 1 ? ` · attempt ${state.attempt}` : ""}
         </span>
       </span>
       <button type="button" className="reconnect-btn" onClick={onRetry} data-tip="Try to connect now">
-        Retry now
+        Reconnect
+      </button>
+      <button type="button" className="reconnect-x" onClick={() => setHidden(true)} aria-label="Hide" data-tip="Hide until the next time the connection drops">
+        ×
       </button>
     </div>
   );
