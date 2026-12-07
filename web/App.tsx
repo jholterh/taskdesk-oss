@@ -2544,7 +2544,7 @@ export function App() {
         ? [
             {
               id: "passwords",
-              label: "Passwords: logins and cards from 1Password…",
+              label: "Passwords: your vaults, import, logins for agents…",
               group: "Taskdesk",
               run: () => setSettings("passwords"),
             },
