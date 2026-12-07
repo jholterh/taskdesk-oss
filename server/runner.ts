@@ -13,7 +13,9 @@ import { query, tool, createSdkMcpServer, forkSession, getSessionMessages, type 
 import { z } from 'zod';
 import { loadRows, observeUsage } from './usagelog.ts';
 import { botChatNote, botNote, budgetLine, familyOf, spentOf, weekStart } from './bots.ts';
-import { agentAppend, freshRunNote, orchestratorSystem, privateNote, whatsappNote } from './prompts.ts';
+import { agentAppend, claudeMemoryNote, freshRunNote, inboxNote, memoryNote, orchestratorSystem, privateNote, STEP_LIST_NOTE, whatsappNote } from './prompts.ts';
+import { claudeMemoryEnv, claudeMemorySettings, memoryBrief, startMemoryImport, whoOf, type MemoryWho } from './memory.ts';
+import { isInboxAgent, readInbox } from './inbox.ts';
 import { combinePicks, earlyCheckDue, earlyPrompt, earlySystem, judgeModel, parseEarly, parsePickIn, pickText, routeCalls, routeModeOf, routePrompt, routeSystemFor, runModelOf, sessionOptions, upgradeReason, upText } from './modelroute.ts';
 import { logRoute } from './routelog.ts';
 import { afterRun, gateDecision, isFailedEnd, isQuietEnd, jobConnectors, limitServers, quietNote, runGate, statePath, workflowEnd } from './schedgate.ts';
@@ -22,7 +24,8 @@ import { uploadPaths } from './uploadpaths.ts';
 import { type AskEv, answerNote, closedNote, asksSomething, keptOpenNote, leftNote, sideQuestion, stateBefore } from './asks.ts';
 import { asPerson, currentPerson, getSettings, useMacOf, userName } from './settings.ts';
 import { getPerson, isMultiplayer, type Person } from './people.ts';
-import { claudeSpawnerFor, runAs, stopRunAs, unitForTask, withRefusal, wrapperExit, wrapperRefusal } from './runas.ts';
+import { claudeSpawnerFor, runAs, stopRunAs, unitForTask, withRefusal, wrapperExit, wrapperHasRelay, wrapperRefusal, type RelayStart } from './runas.ts';
+import type { RelayChild } from './relaychild.ts';
 import { ownerName, taskdeskTools } from './tools.ts';
 import { toolCallsOf } from './toolcalls.ts';
 import { PER_SESSION, personAllServers, personNamedServers, personSessionMcp, pickServers, sessionServers, type McpPick } from './mcp.ts';
@@ -408,6 +411,8 @@ export async function retryPlaceWaits() {
 const closingTasks = new Set<string>();
 /** Turns that came while their task was moving: they start on the server after the move. */
 const closingHeld = new Map<string, Start[]>();
+/** "Send now": the messages queued after the one sent now, for the turn it starts (Inbox.held of that turn). */
+const queuedAfter = new Map<string, Pushed[]>();
 /** One close at a time per person: a second request (a double click, the phone and the desktop app) joins it. */
 const closingRuns = new Map<string, Promise<Closed[]>>();
 export type Closed = { taskId: string; title: string; working: boolean; stopped: boolean; moved: boolean; wip: WipAt[] };
@@ -525,6 +530,9 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
   readonly unread = new Map<string, Pushed>();
   /** Pushed after the inbox closed: they start the next turn. */
   readonly late: Pushed[] = [];
+  /** "Send now" on one queued message: the ones the person queued after it. They stay queued and go into the next
+   *  turn as queued messages, right after its first message (they are not sent now with it). */
+  readonly held: Pushed[] = [];
   /** `taskId`: the chat events of a message learn its uuid (rewind, cancel). */
   private taskId?: string;
   constructor(taskId?: string) {
@@ -563,10 +571,29 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
     this.unread.delete(uuid);
     return true;
   }
+  /** Every message this session did not read, in the order they go to a next session. */
+  left(): Pushed[] {
+    return [...this.unread.values(), ...this.late, ...this.held];
+  }
+  /** Takes out the messages the SDK has not taken yet (a detach: they wait in the task's queue). */
+  takeUnsent(): Pushed[] {
+    const out: Pushed[] = [];
+    for (const m of this.items.splice(0)) {
+      const uuid = (m as { uuid?: string }).uuid;
+      const p = uuid ? this.unread.get(uuid) : undefined;
+      if (uuid) this.unread.delete(uuid);
+      if (p) out.push(p);
+    }
+    return out;
+  }
+  /** A message an earlier service gave the CLI and the CLI has not acknowledged yet (a reattach). */
+  restore(uuid: string, p: Pushed) {
+    this.unread.set(uuid, p);
+  }
   /** The messages no session will read (a stop, an error): they lose their "Queued" mark. */
   settle() {
     if (!this.taskId) return;
-    for (const p of [...this.unread.values(), ...this.late]) for (const id of p.evIds) patchEvent(this.taskId, id, { queued: false });
+    for (const p of this.left()) for (const id of p.evIds) patchEvent(this.taskId, id, { queued: false, sendingNow: false });
   }
   close() {
     this.closed = true;
@@ -627,6 +654,14 @@ type Run = {
   tools: Set<string>;
   /** The service stops (drain): the session was ended at a safe point and goes on after the restart (no afterTurn). */
   parked?: boolean;
+  /** Claude Code under the relay (multiplayer): the session outlives a restart of the service (detach, reattach). */
+  relay?: RelayChild;
+  /** The drain is letting go of this session (detach): it goes on in its relay and here after the restart. */
+  detaching?: boolean;
+  /** When readSession last got a message (the detach waits until the SDK has handed on what it read). */
+  lastMsgAt?: number;
+  /** Tool call ids → their chat events (kept by a detach, so a result after the restart finds its row). */
+  toolEvents?: Map<string, string>;
   /** "Send now" interrupted the turn: its end is not an error, the queued messages start the next turn at once. */
   sendNow?: boolean;
   /** The turn runs in a fresh scheduled run's own session (Task.freshRun), not the task's. */
@@ -684,12 +719,20 @@ function chatHooks(task: Task, fresh: boolean): Options['hooks'] | undefined {
   };
 }
 
-/** The hooks of a session: the chat's (above) and, for a session on this server, the heavy-job slots (heavy.ts). */
+/** The step list's rule next to each message: the same rule in the long system prompt (`agentAppend`) alone was not
+ *  enough, Sonnet made no list for any of four messages with 2–3 tasks; with this line beside the message it did. */
+function stepListHooks(): NonNullable<Options['hooks']>['UserPromptSubmit'] {
+  return [{ hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: STEP_LIST_NOTE } })] }];
+}
+
+/** The hooks of a session: the chat's (above), the step list's rule (not in the WhatsApp chat, which has no step list)
+ *  and, for a session on this server, the heavy-job slots (heavy.ts). */
 function sessionHooks(task: Task, fresh: boolean, here: boolean): Options['hooks'] | undefined {
   const chat = chatHooks(task, fresh);
   const heavy = here && heavyOn() ? heavyHooks() : null;
-  if (!heavy) return chat;
-  return { ...(chat ?? {}), PreToolUse: heavy };
+  const steps = isChat(task) || task.incognito ? null : stepListHooks();
+  if (!heavy && !steps) return chat;
+  return { ...(chat ?? {}), ...(steps ? { UserPromptSubmit: steps } : {}), ...(heavy ? { PreToolUse: heavy } : {}) };
 }
 
 function saveSession(taskId: string, patch: { sessionId?: string; lastUuid?: string | null }) {
@@ -824,6 +867,16 @@ Your folder ${cwd} is this machine's copy of ${localCwd} on the Mac: a separate 
 }
 
 /** Card media from another place: copied to this Mac so the app can play them. */
+/** The Inbox agent's note (prompts.ts inboxNote), with its channels and their writing styles. */
+function inboxAppend(task: Task): string {
+  if (task.incognito || !isInboxAgent(task)) return '';
+  try {
+    return inboxNote(ownerName(task), readInbox(task.owner ?? null).sources);
+  } catch {
+    return '';
+  }
+}
+
 export async function placeMedia(taskId: string, media: string[]): Promise<string[]> {
   const t = getTask(taskId);
   // The place of the running session: the task may have moved during the turn.
@@ -1039,10 +1092,13 @@ function stillOpen(taskId: string) {
 export const agentDevices = (task: Pick<Task, 'owner'>) => ({ computer: isServer() ? computerPlatform(task.owner ?? null) : null });
 
 async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?: string, redelivered = false, who = ownerName(task0), evIds: string[] = [], explain = false) {
+  // Messages queued after a "Send now" one: queued in this turn, right after its first message.
+  const after = explain ? [] : (queuedAfter.get(task0.id) ?? []);
+  if (!explain) queuedAfter.delete(task0.id);
   // The person closes the computer and this task is moving (closeComputer): the turn waits and starts on the server.
   if (closingTasks.has(task0.id) && !explain) {
     const held = closingHeld.get(task0.id) ?? [];
-    held.push({ text, mode, by, askId, who, evIds });
+    held.push({ text, mode, by, askId, who, evIds }, ...after.map((p) => ({ text: p.text, mode, by, askId: undefined, who, evIds: p.evIds })));
     closingHeld.set(task0.id, held);
     return;
   }
@@ -1056,10 +1112,10 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
     if (t)
       updateTask(t.id, {
         busy: true,
-        queue: [...t.queue, { text: text + note, mode }],
+        queue: [...t.queue, { text: text + note, mode }, ...after.map((p) => ({ text: p.text, mode }))],
         ...(answers && !openAsks(t.id).length ? { status: mode === 'continue' ? 'working' : 'input', pending: mode === 'continue' ? null : 'reply' } : {}),
       });
-    for (const id of evIds) patchEvent(task0.id, id, { queued: false });
+    for (const id of [...evIds, ...after.flatMap((p) => p.evIds)]) patchEvent(task0.id, id, { queued: false });
     return;
   }
   if (rewinding.has(task0.id)) {
@@ -1104,6 +1160,7 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
     ...(by === 'system' && scheduledRuns.has(task0.id) ? { prior: { status: task0.status, pending: task0.pending } } : {}),
   };
   running.set(task.id, run);
+  run.inbox.held.push(...after);
   // An explain click keeps the task where it is (its open question or done card stays live while the agent answers).
   updateTask(task.id, {
     busy: true,
@@ -1199,7 +1256,7 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
   // A new session of the WhatsApp chat starts with its open threads and the last two days of the chat.
   if (isChat(task) && !fresh && !task.sessionId) message = `${chatContext(task.owner ?? null, chatNotesDir(task.owner ?? null, homeOf(task)), ownerName(task), 'new')}\n\n${message}`;
 
-  try {
+  await driveTurn(task, run, provider, async () => {
     providerOf(task);
     const place = placeOf(task);
     if (task.incognito) {
@@ -1221,6 +1278,14 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
     // Engines that read new messages only between turns got this one whole: it is no longer queued.
     if (!can(engine, 'liveMessages')) for (const id of evIds) patchEvent(task.id, id, { queued: false });
     await ENGINE_TURNS[engine](task, run, provider, message, evIds);
+  });
+}
+
+/** Runs a turn (`go`) and what follows it: errors into the outcome, the session's last entry, afterTurn. Also the
+ *  second half of a turn a restart interrupted (reattach). */
+async function driveTurn(task: Task, run: Run, provider: Provider, go: () => Promise<void>) {
+  try {
+    await go();
   } catch (err) {
     if (run.abort.signal.aborted) run.outcome.aborted = true;
     else {
@@ -1280,10 +1345,10 @@ async function turnLogin(owner: Person | null, task: Task): Promise<{ env: Recor
 const unitExits = new Map<string, Promise<void>>();
 
 /** spawnClaudeCodeProcess that runs Claude Code as the owner in a systemd unit (runas.ts). `unit`: default the task's. */
-async function ownerSpawner(owner: Person, taskId: string, cwd: string, secrets: Record<string, string>, onStderr?: (d: string) => void, unit = unitForTask(taskId), box?: string) {
+async function ownerSpawner(owner: Person, taskId: string, cwd: string, secrets: Record<string, string>, onStderr?: (d: string) => void, unit = unitForTask(taskId), box?: string, relay?: RelayStart | null) {
   const before = unitExits.get(unit);
   if (before) await Promise.race([before, new Promise((r) => setTimeout(r, 15_000).unref())]);
-  const make = claudeSpawnerFor(owner, { cwd, unit, secrets, onStderr, box });
+  const make = claudeSpawnerFor(owner, { cwd, unit, secrets, onStderr, box, relay });
   let stderrEnd: Promise<void> = Promise.resolve();
   const spawn: typeof make = (o) => {
     const child = make(o);
@@ -1400,16 +1465,31 @@ async function taskServers(task: Task, run: Run, owner: Person | null, remote: b
   return { servers, mcp, personMcp, only, priv };
 }
 
+/** A session that a restart of the service need not end: Claude Code runs under the relay and is still there. */
+const detachable = (run: Run) => !!run.relay && !run.relay.gone && run.relay.exitCode === null && !run.parked;
+
+/** The relay for a new session (where the server's wrapper has it), or the attach of a reattach. Incognito boxes and
+ *  everything off this server start as before. */
+function relayStart(run: Run, incog: boolean, attach?: RelaySnap): RelayStart | null {
+  const onChild = (c: RelayChild) => {
+    run.relay = c;
+  };
+  if (attach) return { attach: true, from: attach.offset, replay: attach.pending, initResponse: attach.init, onChild };
+  if (incog || process.env.TASKDESK_RELAY === 'off' || !wrapperHasRelay()) return null;
+  return { attach: false, from: 0, onChild };
+}
+
 /** Claude Code engine: the Claude account, or another Anthropic-compatible API (OpenRouter, Ollama, LM Studio, …). */
-async function runClaude(task: Task, run: Run, provider: Provider, message: string, evIds: string[] = []) {
+async function runClaude(task: Task, run: Run, provider: Provider, message: string, evIds: string[] = [], attach?: RelaySnap) {
   const owner = isMultiplayer() ? taskOwner(task) : null;
   // Incognito (incognito.ts): the session runs in the task's box, with nothing of Taskdesk or the person.
   const incog = !!task.incognito;
   // Server mode: the account is picked once per session (the active one); a switch later does not move this session.
-  // Multiplayer: an account of the owner (or one shared with them), recorded on the task.
-  const login = provider.kind === 'claude' ? await turnLogin(owner, task) : { env: {}, account: null };
+  // Multiplayer: an account of the owner (or one shared with them), recorded on the task. A reattach keeps the
+  // running session's account (nothing starts, so no login goes out).
+  const login = attach ? { env: {} as Record<string, string>, account: run.account ?? null } : provider.kind === 'claude' ? await turnLogin(owner, task) : { env: {}, account: null };
   run.account = login.account;
-  if (owner) updateTask(task.id, { account: login.account });
+  if (owner && !attach) updateTask(task.id, { account: login.account });
   // Multiplayer: the token goes to the session as a secret (stdin of the run-as wrapper), never in its env.
   // TASKDESK_TASK: everything the session starts carries it, so Taskdesk can end what the task leaves behind (cleanup.ts).
   const env = { ...(owner ? sdkEnv() : providerEnv(provider, task.model, login.env)), ...taskCompactEnv(windowOf(task)), TASKDESK_TASK: task.id, ...botLevelEnv(task) };
@@ -1422,9 +1502,14 @@ async function runClaude(task: Task, run: Run, provider: Provider, message: stri
   // A resumed session goes on from its last entry, or from the point the person rewound to.
   const resumeAt = task.sessionId && !run.fresh ? (getTask(task.id)?.resumeAt ?? null) : null;
   // undefined: a session from before Taskdesk tracked this (the parent of the next message is not known).
-  run.lastUuid = task.sessionId ? (run.fresh ? (task.lastUuid ?? undefined) : (resumeAt ?? getTask(task.id)?.lastUuid ?? undefined)) : null;
-  run.inbox.push(owner ? await shareUploads(owner, task.cwd, task.id, message, incog) : message, evIds, false);
-  const toolEvents = new Map<string, string>();
+  if (!attach) {
+    run.lastUuid = task.sessionId ? (run.fresh ? (task.lastUuid ?? undefined) : (resumeAt ?? getTask(task.id)?.lastUuid ?? undefined)) : null;
+    run.inbox.push(owner ? await shareUploads(owner, task.cwd, task.id, message, incog) : message, evIds, false);
+    // Messages queued after a "Send now" one stay queued: the agent reads them at its next step, as before.
+    for (const p of run.inbox.held.splice(0)) run.inbox.push(p.text, p.evIds);
+  }
+  const toolEvents = run.toolEvents ?? new Map<string, string>();
+  run.toolEvents = toolEvents;
   // Only the connectors the folder's rule allows; without a rule every connector Claude Code has here. Local ones
   // run once in this service for all sessions (mcpproxy.ts), not as a set of processes per session. On another place
   // every connector runs on this Mac (same logins, keys stay here; chrome-devtools is this Mac's Chrome). Claude in
@@ -1448,12 +1533,17 @@ async function runClaude(task: Task, run: Run, provider: Provider, message: stri
   const spawner = owner && !onMac ? await ownerSpawner(owner, task.id, incog ? INCOGNITO_HOME : task.cwd, login.env, (d) => {
     run.refusal = wrapperRefusal(d) ?? run.refusal;
     if (/error|taskdesk-as:/i.test(d)) console.error(`[${task.id}@${owner.id}] ${d.trim()}`);
-  }, undefined, incog ? boxFor(task.id) : undefined) : null;
+  }, undefined, incog ? boxFor(task.id) : undefined, relayStart(run, incog, attach)) : null;
   if (spawner) {
     run.unit = spawner.unit;
     run.stderrEnd = spawner.stderrEnd;
   }
   if (run.abort.signal.aborted) throw new Error('aborted');
+  // Taskdesk memory (memory.ts): here Claude Code's own memory is the store; on another place it has the index and tools.
+  const memWho = whoOf(task);
+  const memSettings = !incog && !remote && !onMac ? claudeMemorySettings(memWho) : null;
+  const memText = incog ? '' : remote || onMac ? await memoryText(task, memWho) : memSettings ? claudeMemoryNote(ownerName(task)) : '';
+  if (!incog) Object.assign(env, claudeMemoryEnv(memWho));
   const { advisorModel, ...sessionOpts } = sessionOptions(provider.kind, routeModeOf(getSettings().routeMode), task.model, !!task.route);
   const q = query({
     prompt: run.inbox,
@@ -1471,7 +1561,7 @@ async function runClaude(task: Task, run: Run, provider: Provider, message: stri
       settingSources: incog ? [] : ['user', 'project', 'local'],
       // Per mode (modelroute.ts): effort, Economy: Explore on Haiku and general-purpose on Sonnet, Sonnet fallback.
       ...(!incog ? sessionOpts : {}),
-      systemPrompt: incog ? { type: 'preset', preset: 'claude_code' } : { type: 'preset', preset: 'claude_code', append: agentAppend(ownerName(task), agentDevices(task)) + (remote || onMac ? placeNote(place, task.cwd, cwd, ownerName(task)) : '') + (priv ? privateNote(ownerName(task)) : '') + (task.channel === 'whatsapp' ? whatsappNote(ownerName(task), chatNotesShown(task.owner ?? null, homeOf(task)), agentDevices(task), linkedLabels(task.owner ?? null)) : '') + (task.bot && !task.channel ? botChatNote({ id: task.id, bot: task.bot }, ownerName(task)) : '') },
+      systemPrompt: incog ? { type: 'preset', preset: 'claude_code' } : { type: 'preset', preset: 'claude_code', append: agentAppend(ownerName(task), agentDevices(task)) + (remote || onMac ? placeNote(place, task.cwd, cwd, ownerName(task)) : '') + (priv ? privateNote(ownerName(task)) : '') + (task.channel === 'whatsapp' ? whatsappNote(ownerName(task), chatNotesShown(task.owner ?? null, homeOf(task)), agentDevices(task), linkedLabels(task.owner ?? null)) : '') + (task.bot && !task.channel ? botChatNote({ id: task.id, bot: task.bot }, ownerName(task)) : '') + inboxAppend(task) + memText },
       mcpServers: incog ? {} : { ...servers, ...(remote || onMac ? {} : limitServers(vaultServers(task), only)), taskdesk: taskdeskServer(task.id, run.outcome) },
       // SDK 0.3.333 sends the servers in the initialize request, which needs Claude Code 2.1.326+. The person's Mac and
       // SSH places run their own Claude Code (a Mac had 2.1.278): there the old --mcp-config flag, which every version reads.
@@ -1491,7 +1581,7 @@ async function runClaude(task: Task, run: Run, provider: Provider, message: stri
       ...(sessionHooks(task, !!run.fresh, !remote && !onMac && !incog) ? { hooks: sessionHooks(task, !!run.fresh, !remote && !onMac && !incog) } : {}),
       env,
       // Private sessions keep their memory in their own folder, which the kit's memory sync never copies.
-      ...(!incog && (settings || priv || advisorModel) ? { settings: { ...(settings ?? {}), ...(priv ? privateSettings() : {}), ...(advisorModel ? { advisorModel } : {}) } } : {}),
+      ...(!incog && (settings || priv || advisorModel || memSettings) ? { settings: { ...(settings ?? {}), ...(memSettings ?? {}), ...(priv ? privateSettings() : {}), ...(advisorModel ? { advisorModel } : {}) } } : {}),
       title: task.sessionId || incog ? undefined : `Taskdesk: ${task.title}${run.fresh ? ' (scheduled run)' : ''}`,
       stderr: (d) => {
         if (/error/i.test(d)) console.error(`[${task.id}] ${d.trim()}`);
@@ -1508,6 +1598,7 @@ async function runClaude(task: Task, run: Run, provider: Provider, message: stri
 
 async function readSession(task: Task, run: Run, provider: Provider, q: ReturnType<typeof query>, mcp: McpPick, place: Place, toolEvents: Map<string, string>) {
   for await (const m of q as AsyncIterable<SDKMessage>) {
+    run.lastMsgAt = Date.now();
     observeUsage({ task: task.id, person: task.owner, kind: run.fresh || scheduledRuns.has(task.id) ? 'workflow' : 'task', account: run.account ?? null, provider: provider.kind }, m);
     if (m.type === 'user' && 'isReplay' in m && m.isReplay && m.uuid) {
       run.inbox.ack(m.uuid, { parentUuid: run.lastUuid, sessionId: m.session_id || (run.fresh ? getTask(task.id)?.freshRun?.sessionId : getTask(task.id)?.sessionId) || null });
@@ -1532,8 +1623,9 @@ async function readSession(task: Task, run: Run, provider: Provider, q: ReturnTy
     } else handleMessage(task.id, m, run, toolEvents, true, run.account ?? null);
     trackSubagents(task.id, m, run);
     trackTools(run.tools, m);
-    // The service stops: end the session as soon as no tool call runs (its result is in the session).
-    if (draining && !run.tools.size) {
+    // The service stops: end the session as soon as no tool call runs (its result is in the session). A session under
+    // the relay is not ended: the drain lets go of it (detach) and it goes on after the restart.
+    if (draining && !detachable(run) && !run.tools.size) {
       ends.push(park(task.id, run));
       break;
     }
@@ -1663,7 +1755,7 @@ async function codexTurn(task: Task, run: Run, provider: Provider, message: stri
   const headers = { 'x-taskdesk': '1' };
   const connectors = Object.fromEntries(names.map((n) => [n, { url: engineUrl(task.id, n), http_headers: headers, ...auth, tool_timeout_sec: 3600, startup_timeout_sec: 30, default_tools_approval_mode: 'approve' }]));
   run.unit = unitForTask(task.id);
-  const instructions = agentAppend(ownerName(task), agentDevices(task)) + (task.channel === 'whatsapp' ? whatsappNote(ownerName(task), chatNotesShown(task.owner ?? null, homeOf(task)), agentDevices(task), linkedLabels(task.owner ?? null)) : '') + (task.bot && !task.channel ? botChatNote({ id: task.id, bot: task.bot }, ownerName(task)) : '') + CODEX_NOTE;
+  const instructions = agentAppend(ownerName(task), agentDevices(task)) + (task.channel === 'whatsapp' ? whatsappNote(ownerName(task), chatNotesShown(task.owner ?? null, homeOf(task)), agentDevices(task), linkedLabels(task.owner ?? null)) : '') + (task.bot && !task.channel ? botChatNote({ id: task.id, bot: task.bot }, ownerName(task)) : '') + inboxAppend(task) + (await memoryText(task, whoOf(task))) + CODEX_NOTE;
   if (shared && !task.sessionId) message = `<developer_instructions>\n${instructions}\n</developer_instructions>\n\n${message}`;
   const codex = codexClient(task, provider, {
     ...(shared ? {} : { developer_instructions: instructions }),
@@ -1723,6 +1815,13 @@ async function runAntigravity(task: Task, run: Run, provider: Provider, message:
   } finally {
     endEngineTurn(task);
   }
+}
+
+/** The memory part of a turn's prompt for an engine without the native memory: the index and the rules (taskdesk mode). */
+async function memoryText(task: Task, who: MemoryWho): Promise<string> {
+  if (task.incognito) return '';
+  const brief = await memoryBrief(who, task.cwd);
+  return brief ? memoryNote(ownerName(task), brief) : '';
 }
 
 /** One turn of a task, per engine (engines.ts says what each can do). A new engine is one entry here. */
@@ -1881,7 +1980,7 @@ async function agyTurn(task: Task, run: Run, provider: Provider, message: string
     // connectors first, then the taskdesk tools, then the task's connectors (agy shows only part of the tools, in order).
     const bridge = (n: string) => bridgeServer(process.execPath, engineUrl(task.id, n), token, n);
     const mcpServers = [...names.filter((n) => n === CALLER).map(bridge), bridgeServer(process.execPath, `http://127.0.0.1:${PORT}/mcp/${task.id}`, token), ...names.filter((n) => n !== CALLER).map(bridge)];
-    const append = agentAppend(ownerName(task), agentDevices(task)) + (task.channel === 'whatsapp' ? whatsappNote(ownerName(task), chatNotesShown(task.owner ?? null, homeOf(task)), agentDevices(task), linkedLabels(task.owner ?? null)) : '') + (task.bot && !task.channel ? botChatNote({ id: task.id, bot: task.bot }, ownerName(task)) : '') + AGY_NOTE;
+    const append = agentAppend(ownerName(task), agentDevices(task)) + (task.channel === 'whatsapp' ? whatsappNote(ownerName(task), chatNotesShown(task.owner ?? null, homeOf(task)), agentDevices(task), linkedLabels(task.owner ?? null)) : '') + (task.bot && !task.channel ? botChatNote({ id: task.id, bot: task.bot }, ownerName(task)) : '') + inboxAppend(task) + (await memoryText(task, whoOf(task))) + AGY_NOTE;
     const meta = { antigravity: { systemPrompt: { append } } };
     let resumed = false;
     if (task.sessionId && (task.sessionProvider ?? '') === provider.id) {
@@ -2263,7 +2362,7 @@ async function settleTurn(taskId: string, run: Run) {
   // Messages this session did not read go to the newer turn; its state stays as it set it.
   const newer = newerTurn(taskId, run);
   if (newer) {
-    const left = [...run.inbox.unread.values(), ...run.inbox.late];
+    const left = run.inbox.left();
     run.inbox.settle();
     for (const p of left) newer.inbox.push(p.text, p.evIds);
     scheduledRuns.delete(taskId);
@@ -2283,13 +2382,14 @@ async function settleTurn(taskId: string, run: Run) {
   // that came meanwhile are in the chat it hands over.
   if (closingTasks.has(taskId)) {
     // Messages the session did not read wait for the server, like the ones that come during the move.
-    const left = [...run.inbox.unread.values(), ...run.inbox.late];
+    const left = run.inbox.left();
     run.inbox.settle();
     if (left.length) closingHeld.set(taskId, [...(closingHeld.get(taskId) ?? []), ...left.map((p) => ({ text: p.text, mode: run.mode, by: 'person' as UserBy, who: ownerName(task), evIds: p.evIds }))]);
     return;
   }
 
   // "Send now" interrupted the step on purpose: the session's end is no error, the queued messages go in now.
+  const sentNow = !!run.sendNow;
   if (run.sendNow) {
     outcome.error = null;
     run.sendNow = false;
@@ -2297,7 +2397,9 @@ async function settleTurn(taskId: string, run: Run) {
   // Messages that came after the session closed (or that it never read) start the next turn. Not after an error:
   // a session that fails before it reads anything (Claude Code missing, the run-as wrapper refusing) would start
   // again and again; the messages stay in the chat and the error card offers to go on.
-  const pending = [...run.inbox.unread.values(), ...run.inbox.late];
+  // After "Send now" only the messages sent now start the turn; the ones queued after them stay queued in it.
+  const pending = sentNow && !outcome.aborted ? [...run.inbox.late] : run.inbox.left();
+  const queuedLater = sentNow && !outcome.aborted ? [...run.inbox.held, ...run.inbox.unread.values()] : [];
   if (pending.length && (outcome.aborted || outcome.error)) run.inbox.settle();
   // A rewind point the CLI could not go on from (not in the session any more): the next turn goes on from the end.
   if (outcome.error && getTask(taskId)?.resumeAt) {
@@ -2305,6 +2407,7 @@ async function settleTurn(taskId: string, run: Run) {
     addEvent(taskId, { kind: 'status', text: 'Claude Code could not go on from the rewind point; the next turn goes on from the end of the session.' });
   }
   if (pending.length && !outcome.aborted && !outcome.error) {
+    if (queuedLater.length) queuedAfter.set(taskId, queuedLater);
     await runTurn(task, pending.map((p) => p.text).join('\n\n'), run.mode, 'person', undefined, true, undefined, pending.flatMap((p) => p.evIds));
     return;
   }
@@ -2367,8 +2470,16 @@ async function settleTurn(taskId: string, run: Run) {
         await runTurn(task, text, 'continue', 'system');
         return;
       }
+      // None left on the server: this computer's own Claude login goes on (the server never blocks a private session).
+      if (!next && claudeConfigured(null) && !providerLimits.limited(null, 'claude')) {
+        activity(taskId, 'account', `Account switched from ${from} to this computer's Claude login: ${limited ? 'usage limit' : problem!.reason}`);
+        const text = 'The Claude account was switched after a problem with the account. Continue where you stopped.';
+        addEvent(taskId, { kind: 'user', text, by: 'system', mode: 'continue' });
+        await runTurn(task, text, 'continue', 'system');
+        return;
+      }
       const why = limited ? limited.text.replace(/[.!]?$/, '.') : `${from}: ${problem!.reason.replace(/[.!]?$/, '.')}`;
-      addEvent(taskId, { kind: 'status', text: `${why} No other Claude account of your Taskdesk server is usable right now. Reply to try again (this computer's own Claude login is used when the server has none), or switch the account or provider (⇧A).` });
+      addEvent(taskId, { kind: 'status', text: `${why} No other Claude account of your Taskdesk server or of this computer is usable right now. Add or switch an account or provider (⇧A), then reply to go on.` });
       updateTask(taskId, { status: 'input', pending: 'limit', limitResetsAt: limited?.resetsAt ?? null });
       run.keepFresh = true;
       return;
@@ -2637,6 +2748,8 @@ async function oneShot(task: Task, o: { system: string; prompt: string; readFile
   // Multiplayer: the session runs as another user; only the wrapper can end its unit.
   const onAbort = () => spawner && stopRunAs(spawner.unit).catch(() => {});
   o.abort?.signal.addEventListener('abort', onAbort, { once: true });
+  // A private session: an account of the Taskdesk server first (privatelogin.ts), like its turns.
+  const fromServer = owner || isServer() || p.kind !== 'claude' ? null : await privateServerLogin();
   const q = query({
     prompt: o.prompt,
     options: {
@@ -2655,7 +2768,7 @@ async function oneShot(task: Task, o: { system: string; prompt: string; readFile
       extraArgs: { 'strict-mcp-config': null },
       maxTurns: o.maxTurns,
       persistSession: false,
-      env: owner ? sdkEnv() : providerEnv(p, model),
+      env: owner ? sdkEnv() : providerEnv(p, model, fromServer?.env),
       ...(settings ? { settings } : {}),
       ...(o.abort ? { abortController: o.abort } : {}),
     },
@@ -2912,6 +3025,8 @@ function stoppedRow(taskId: string) {
 
 export function stop(taskId: string, by?: ActBy) {
   dropHeld(taskId);
+  for (const p of queuedAfter.get(taskId) ?? []) for (const id of p.evIds) patchEvent(taskId, id, { queued: false });
+  queuedAfter.delete(taskId);
   if (by) stoppedBy.set(taskId, by);
   else stoppedBy.delete(taskId);
   // After a turn the orchestrator may be deciding (no run then): the stop ends it and afterTurn respects it.
@@ -2922,6 +3037,7 @@ export function stop(taskId: string, by?: ActBy) {
   run.inbox.settle();
   run.inbox.unread.clear();
   run.inbox.late.length = 0;
+  run.inbox.held.length = 0;
   run.abort.abort();
   // Multiplayer: the session runs as another user; only the wrapper can end its unit (also its children).
   if (run.unit) stopRunAs(run.unit).catch(() => {});
@@ -3130,8 +3246,12 @@ export async function cancelQueued(taskId: string, eventId: string) {
   let ok = false;
   if (run) {
     const late = run.inbox.late.findIndex((p) => p.evIds.includes(eventId));
+    const held = run.inbox.held.findIndex((p) => p.evIds.includes(eventId));
     if (late >= 0) {
       run.inbox.late.splice(late, 1);
+      ok = true;
+    } else if (held >= 0) {
+      run.inbox.held.splice(held, 1);
       ok = true;
     } else if (ev.uuid && run.inbox.unpush(ev.uuid)) ok = true;
     else if (ev.uuid && run.inbox.unread.has(ev.uuid) && run.q) {
@@ -3150,8 +3270,9 @@ export async function cancelQueued(taskId: string, eventId: string) {
   patchEvent(taskId, eventId, { hidden: 'cancelled', queued: false });
 }
 
-/** "Send now" for a queued message: the agent stops its current step (a long command, a wait) and reads the queued
- *  messages at once, in their order, as the next turn of the same session. Claude sessions only. */
+/** "Send now" for a queued message: the agent stops its current step (a long command, a wait) and reads that message
+ *  (and the ones queued before it, in their order) at once, as the next turn of the same session. Messages queued
+ *  after it stay queued: the agent reads them at its next step of that turn, as before. Claude sessions only. */
 export async function sendNow(taskId: string, eventId: string) {
   const ev = getEvents(taskId).find((e) => e.id === eventId);
   if (!ev || ev.kind !== 'user' || !ev.queued) throw new Error('The agent already read this message.');
@@ -3160,26 +3281,57 @@ export async function sendNow(taskId: string, eventId: string) {
   if (!run) throw new Error('The agent is not working: the message starts its next turn by itself.');
   if (!run.q) throw new Error('Send now works for Claude sessions only.');
   const q = run.q as unknown as { cancelAsyncMessage(uuid: string): Promise<boolean>; interrupt(): Promise<unknown> };
-  // Every message the CLI has not read yet comes out of the session, in order, and waits for the next turn.
-  const moved: Pushed[] = [];
-  for (const [uuid, p] of [...run.inbox.unread]) {
-    const ok = run.inbox.unpush(uuid) || (await q.cancelAsyncMessage(uuid).catch(() => false));
-    if (!ok) continue; // the CLI read it meanwhile: it is in the conversation already
-    run.inbox.unread.delete(uuid);
-    moved.push(p);
-  }
-  run.inbox.late.unshift(...moved);
-  if (!run.inbox.late.length) throw new Error('The agent already read this message.');
-  // Still unread until the next turn starts, but on its way: the clients show "Sending now…" instead of Send now / Cancel.
-  for (const p of run.inbox.late) for (const id of p.evIds) patchEvent(taskId, id, { queued: true, sendingNow: true });
-  const owner = getTask(taskId);
-  const note = `[Taskdesk: ${owner ? ownerName(owner) : 'The person'} stopped your current step to send this now. A command that was running was ended; start it again only if it is still needed.]`;
-  run.inbox.late[0] = { ...run.inbox.late[0], text: `${note}\n\n${run.inbox.late[0].text}` };
-  if (run.idle) {
-    // Between turns (only waiting for background agents): no step to stop; the CLI reads them at once.
-    for (const p of run.inbox.late.splice(0)) run.inbox.push(p.text, p.evIds, false);
+  const inbox = run.inbox;
+  const has = (p: Pushed) => p.evIds.includes(eventId);
+  const mark = (ps: Pushed[]) => {
+    for (const p of ps) for (const id of p.evIds) patchEvent(taskId, id, { queued: true, sendingNow: true });
+  };
+  // Held after an earlier Send now (that step is stopping already): it goes now too, with the ones before it.
+  const h = inbox.held.findIndex(has);
+  if (h >= 0) {
+    if (!run.sendNow) throw new Error('The agent is starting its next step; try again in a moment.');
+    const go = inbox.held.splice(0, h + 1);
+    inbox.late.push(...go);
+    mark(go);
     return;
   }
+  // The messages the CLI has not read yet come out of the session, in order: up to this one they go now, the
+  // ones after it wait (held) and go into the next turn as queued messages.
+  const list = [...inbox.unread];
+  const at = list.findIndex(([, p]) => has(p));
+  const moved: Pushed[] = [];
+  const kept: Pushed[] = [];
+  for (const [i, [uuid, p]] of list.entries()) {
+    const ok = inbox.unpush(uuid) || (await q.cancelAsyncMessage(uuid).catch(() => false));
+    if (!ok) continue; // the CLI read it meanwhile: it is in the conversation already
+    inbox.unread.delete(uuid);
+    (at < 0 || i <= at ? moved : kept).push(p);
+  }
+  // After an earlier Send now `late` holds what goes now already (older); else what came after the inbox closed (newer).
+  const first = !run.sendNow;
+  if (first) inbox.late.unshift(...moved);
+  else inbox.late.push(...moved);
+  inbox.held.push(...kept);
+  if (!inbox.late.some(has)) {
+    // Nothing of it left to send now: put the others back as they were.
+    if (!inbox.late.length) for (const p of inbox.held.splice(0)) inbox.push(p.text, p.evIds);
+    throw new Error('The agent already read this message.');
+  }
+  // Still unread until the next turn starts, but on its way: the clients show "Sending now…" instead of Send now / Cancel.
+  mark(inbox.late);
+  if (first) {
+    const owner = getTask(taskId);
+    const note = `[Taskdesk: ${owner ? ownerName(owner) : 'The person'} stopped your current step to send this now. A command that was running was ended; start it again only if it is still needed.]`;
+    inbox.late[0] = { ...inbox.late[0], text: `${note}\n\n${inbox.late[0].text}` };
+  }
+  if (run.idle) {
+    // Between turns (only waiting for background agents): no step to stop; the CLI reads them at once, the held
+    // ones stay queued behind them.
+    for (const p of inbox.late.splice(0)) inbox.push(p.text, p.evIds, false);
+    for (const p of inbox.held.splice(0)) inbox.push(p.text, p.evIds);
+    return;
+  }
+  if (!first) return; // the step is stopping already
   run.sendNow = true;
   activity(taskId, 'stop', 'Sent now: the current step was stopped');
   await q.interrupt().catch((e: Error) => console.error(`[${taskId}] interrupt failed: ${e.message}`));
@@ -3219,44 +3371,146 @@ async function park(taskId: string, run: Run): Promise<void> {
   if (run.parked) return;
   run.parked = true;
   const t = getTask(taskId);
-  const pending = [...run.inbox.unread.values(), ...run.inbox.late];
+  const pending = run.inbox.left();
   if (t) updateTask(taskId, { busy: true, queue: [...t.queue, ...pending.map((p) => ({ text: p.text, mode: run.mode }))] });
   run.inbox.settle();
   run.inbox.unread.clear();
   run.inbox.late.length = 0;
+  run.inbox.held.length = 0;
   run.inbox.close();
   run.abort.abort();
   if (run.unit) await stopRunAs(run.unit).catch((e) => console.error(String(e)));
 }
 
+/** The turn's state a detach keeps in `Task.relay.run`, for the reattach after the restart. */
+type RunSnap = {
+  mode: Mode;
+  lastUuid: string | null | undefined;
+  tools: string[];
+  live: string[];
+  idle: boolean;
+  account: string | null;
+  outcome: TurnOutcome;
+  toolEvents: [string, string][];
+  unread: [string, Pushed][];
+  reopen: string[];
+  scheduled: boolean;
+} & Pick<Run, 'before' | 'asked' | 'askedIds' | 'prior' | 'fresh' | 'keepFresh' | 'compact'>;
+type RelaySnap = Omit<NonNullable<Task['relay']>, 'run'> & { run: RunSnap };
+
+/** The state of a run for after the restart (all plain data). */
+export function snapshotRun(taskId: string, run: Run): RunSnap {
+  return {
+    mode: run.mode,
+    lastUuid: run.lastUuid,
+    tools: [...run.tools],
+    live: [...run.live],
+    idle: run.idle,
+    account: run.account ?? null,
+    outcome: run.outcome,
+    toolEvents: [...(run.toolEvents ?? new Map<string, string>())],
+    unread: [...run.inbox.unread],
+    reopen: run.reopen,
+    scheduled: scheduledRuns.has(taskId),
+    before: run.before,
+    asked: run.asked,
+    askedIds: run.askedIds,
+    prior: run.prior,
+    fresh: run.fresh,
+    keepFresh: run.keepFresh,
+    compact: run.compact,
+  };
+}
+
+/** A run again from its snapshot, with a new inbox (the messages the CLI has not acknowledged yet are still its). */
+export function runFromSnap(taskId: string, s: RunSnap): Run {
+  const run: Run = {
+    abort: new AbortController(),
+    inbox: new Inbox(taskId),
+    outcome: s.outcome,
+    mode: s.mode,
+    live: new Set(s.live),
+    idle: s.idle,
+    account: s.account,
+    reopen: s.reopen ?? [],
+    lastUuid: s.lastUuid,
+    tools: new Set(s.tools),
+    toolEvents: new Map(s.toolEvents),
+    before: s.before,
+    asked: s.asked,
+    askedIds: s.askedIds,
+    prior: s.prior,
+    fresh: s.fresh,
+    keepFresh: s.keepFresh,
+    compact: s.compact,
+  };
+  for (const [uuid, p] of s.unread ?? []) run.inbox.restore(uuid, p);
+  return run;
+}
+
 /**
- * The service stops (SIGTERM in server mode): no new turns start, and each running session ends as soon as no tool
- * call runs, so a build or a test the agent started finishes and its result is saved in the session. After `maxMs`
- * the rest end where they are (as before). The tasks stay busy: recover() resumes them after the restart. Turns
- * that end by themselves in the meantime finish as usual.
+ * Lets go of a session under the relay without ending it (the service stops): the SDK gets no new lines, answers what
+ * it already has (MCP calls, hooks; at most 15 s, the rest goes again to the next service), readSession takes in what
+ * the SDK handed on, then the turn's state and the relay's offset go into `Task.relay` and the attach ends. Claude Code
+ * keeps working; recover() attaches again after the start. Messages the SDK had not taken wait in the task's queue.
  */
-export async function drain(maxMs: number): Promise<{ parked: number; forced: number }> {
+async function detach(taskId: string, run: Run): Promise<void> {
+  const relay = run.relay;
+  if (!relay || run.detaching) return;
+  run.detaching = true;
+  relay.hold();
+  const until = Date.now() + 15_000;
+  while (Date.now() < until && relay.openRequests().length) await wait(100);
+  // Quiet for a moment: readSession has what the SDK read, and what the SDK wrote went through the attach.
+  const quiet = Date.now() + 3_000;
+  while (Date.now() < quiet && Date.now() - Math.max(run.lastMsgAt ?? 0, relay.lastWriteAt) < 300) await wait(50);
+  if (relay.exitCode !== null || relay.gone) {
+    // Ended meanwhile: the turn finishes as usual (or the restart resumes it).
+    run.detaching = false;
+    relay.release();
+    return;
+  }
+  const t = getTask(taskId);
+  const unsent = [...run.inbox.takeUnsent(), ...run.inbox.late, ...run.inbox.held];
+  run.inbox.late.length = 0;
+  run.inbox.held.length = 0;
+  const snap: RelaySnap = { unit: run.unit ?? unitForTask(taskId), offset: relay.offset, pending: relay.openRequests(), at: Date.now(), init: relay.initResponse, run: snapshotRun(taskId, run) };
+  if (t) updateTask(taskId, { busy: true, relay: snap as unknown as Task['relay'], queue: [...t.queue, ...unsent.map((p) => ({ text: p.text, mode: run.mode }))] });
+  run.parked = true;
+  relay.detach();
+}
+
+/**
+ * The service stops (SIGTERM in server mode): no new turns start. Sessions under the relay go on in their units
+ * (detach, at once); every other session ends as soon as no tool call runs, so a build or a test the agent started
+ * finishes and its result is saved in the session. After `maxMs` the rest end where they are. The tasks stay busy:
+ * recover() attaches again or resumes them after the restart. Turns that end by themselves meanwhile finish as usual.
+ */
+export async function drain(maxMs: number): Promise<{ parked: number; forced: number; detached: number }> {
   draining = true;
   if (timer) clearInterval(timer);
   timer = null;
   const all = running.size;
   let forced = 0;
   const end = (id: string, run: Run) => {
-    if (run.parked) return;
+    if (run.parked || run.detaching) return;
     if (run.tools.size) forced++;
     ends.push(park(id, run));
   };
+  const detaching = [...running].filter(([, run]) => detachable(run));
+  const detaches = Promise.all(detaching.map(([id, run]) => detach(id, run).catch((e) => console.error(`[${id}] detach: ${String(e)}`))));
   // Idle sessions (a turn ended, a background subagent works) and the ones between tool calls end now.
   for (const [id, run] of running) if (!run.tools.size) end(id, run);
   const deadline = Date.now() + maxMs;
-  while (Date.now() < deadline && [...running.values()].some((r) => !r.parked)) {
+  while (Date.now() < deadline && [...running.values()].some((r) => !r.parked && !r.detaching)) {
     // readSession parks a session at its next safe point; this only waits.
     for (const [id, run] of running) if (!run.parked && !run.tools.size) end(id, run);
     await wait(250);
   }
   for (const [id, run] of running) end(id, run);
-  await Promise.race([Promise.all(ends), new Promise((r) => setTimeout(r, 30_000).unref())]);
-  return { parked: all - forced, forced };
+  await Promise.race([Promise.all([...ends, detaches]), new Promise((r) => setTimeout(r, 30_000).unref())]);
+  const detached = detaching.filter(([, run]) => run.parked).length;
+  return { parked: all - forced - detached, forced, detached };
 }
 
 /** A task in Working that never got a session or a turn: the start of a new task was cut off by a restart. */
@@ -3301,25 +3555,82 @@ export function recover() {
       void send(t.id, t.prompt, 'continue', 'person', undefined, { person: t.createdBy?.kind === 'person' ? t.createdBy.person : (t.owner ?? null) });
       continue;
     }
+    const snap = (t.relay ?? null) as RelaySnap | null;
+    if (snap) updateTask(t.id, { relay: null });
     if (!t.busy) continue;
     updateTask(t.id, { busy: false });
     const queued = t.queue.map((q) => q.text);
     updateTask(t.id, { queue: [] });
-    // Multiplayer: the session's unit is not bound to the service. One left from a crash (the service died without a
-    // drain) ends first, so the old and the new session never run side by side.
-    const stale = isMultiplayer() && t.owner ? stopRunAs(unitForTask(t.id)).catch((e) => console.error(String(e))) : Promise.resolve();
-    // A busy task was in a turn, also when it already asked the person and kept working: it goes on where it stopped.
-    if (t.status === 'archived') continue;
     // Read before send(): the task object is live and send() sets it to working.
     const asked = t.status === 'input' && t.pending === 'ask' && openAsks(t.id).length > 0;
-    const note = `The Taskdesk service restarted while you were working. Check where you stopped and continue.${stillOpen(t.id)}`;
-    void stale.then(() => {
-      // Incognito: only the person's own words (or one neutral line) reach the agent.
-      if (t.incognito) void send(t.id, queued.length ? queued.join('\n\n') : INCOGNITO_CONTINUE, 'continue', 'system', undefined, { verbatim: true });
-      else void send(t.id, note + whileWorked(t, queued), 'continue', 'system');
-      // Its open question still waits for the person: keep the task under Needs input while it works.
-      if (asked) updateTask(t.id, { status: 'input', pending: 'ask' });
-    });
+    // The session went on in its relay while the service restarted: attach again, the turn goes on where it is.
+    if (snap && reattachable(t, snap)) {
+      void reattach(t, snap, queued, asked).catch((e) => console.error(`[${t.id}] reattach: ${String(e)}`));
+      continue;
+    }
+    resumeAfterRestart(t, queued, asked);
+  }
+}
+
+/** A snapshot this start can attach to: a Claude Code session of a person on this server, from the last few minutes. */
+function reattachable(t: Task, snap: RelaySnap): boolean {
+  if (!isMultiplayer() || !t.owner || t.incognito || t.status === 'archived') return false;
+  if (engineOf(getProvider(t.provider)) !== 'claude' || snap.unit !== unitForTask(t.id)) return false;
+  return Date.now() - snap.at < 30 * 60_000 && Number.isSafeInteger(snap.offset);
+}
+
+/** After a restart: the task's session ended with the old service; a new turn resumes it with a note. */
+function resumeAfterRestart(t: Task, queued: string[], asked: boolean) {
+  // Multiplayer: the session's unit is not bound to the service. One left from a crash (the service died without a
+  // drain) ends first, so the old and the new session never run side by side.
+  const stale = isMultiplayer() && t.owner ? stopRunAs(unitForTask(t.id)).catch((e) => console.error(String(e))) : Promise.resolve();
+  // A busy task was in a turn, also when it already asked the person and kept working: it goes on where it stopped.
+  if (t.status === 'archived') return;
+  const note = `The Taskdesk service restarted while you were working. Check where you stopped and continue.${stillOpen(t.id)}`;
+  void stale.then(() => {
+    // Incognito: only the person's own words (or one neutral line) reach the agent.
+    if (t.incognito) void send(t.id, queued.length ? queued.join('\n\n') : INCOGNITO_CONTINUE, 'continue', 'system', undefined, { verbatim: true });
+    else void send(t.id, note + whileWorked(t, queued), 'continue', 'system');
+    // Its open question still waits for the person: keep the task under Needs input while it works.
+    if (asked) updateTask(t.id, { status: 'input', pending: 'ask' });
+  });
+}
+
+/**
+ * The second half of a turn a restart interrupted: the session kept running in its relay (detach); a new SDK session
+ * attaches from the offset the old service had read, and the turn ends as usual (afterTurn, the orchestrator). The
+ * messages that came during the restart go in as live messages. When the relay is gone (the session ended, the
+ * server rebooted) before anything came, the task resumes the old way (resumeAfterRestart).
+ */
+async function reattach(t: Task, snap: RelaySnap, queued: string[], asked: boolean) {
+  const run = runFromSnap(t.id, snap.run);
+  if (snap.run.scheduled) scheduledRuns.add(t.id);
+  running.set(t.id, run);
+  updateTask(t.id, { busy: true });
+  for (const q of queued) run.inbox.push(q);
+  const provider = getProvider(t.provider);
+  let fellBack = false;
+  console.log(`[${t.id}] attaching again to its session (offset ${snap.offset}, ${snap.pending.length} open request(s))`);
+  await driveTurn(t, run, provider, async () => {
+    try {
+      await runClaude(getTask(t.id) ?? t, run, provider, '', [], snap);
+    } catch (e) {
+      if (!run.lastMsgAt && !run.abort.signal.aborted) {
+        console.error(`[${t.id}] reattach failed, resuming the session instead: ${String(e)}`);
+        fellBack = true;
+        run.parked = true;
+        return;
+      }
+      throw e;
+    }
+    if (!run.lastMsgAt && run.relay?.gone) {
+      fellBack = true;
+      run.parked = true;
+    }
+  });
+  if (fellBack) {
+    updateTask(t.id, { busy: false });
+    resumeAfterRestart(getTask(t.id) ?? t, queued, asked);
   }
 }
 
@@ -3635,6 +3946,8 @@ export function startTimers() {
     setInterval(() => void retryPlaceWaits(), 20_000).unref();
     onMacReady(() => setTimeout(() => void retryPlaceWaits(), 5000).unref());
   }
+  // Taskdesk memory: Claude Code's own memory folders into the store, at start and every 6 hours (memory.ts).
+  startMemoryImport();
   // Heavy-job slots: the lists show which task waits for one (heavy.ts).
   if (heavyOn()) heavyPoll(() => listTasks().filter((t) => t.busy || t.heavyWait), (id, w) => updateTask(id, { heavyWait: w }));
 }
@@ -3689,8 +4002,10 @@ export async function askSmall(system: string, prompt: string, task?: Task): Pro
       clearTimeout(t);
     }
   }
+  // A private session: an account of the Taskdesk server first (privatelogin.ts), like its turns.
+  const fromServer = isServer() ? null : await privateServerLogin();
   // No Claude login at all: no answer (the callers have a rule for that), instead of a Claude Code that fails.
-  if (!isMultiplayer() && !claudeConfigured(null)) return '';
+  if (!fromServer && !isMultiplayer() && !claudeConfigured(null)) return '';
   const p = getProvider('claude');
   const mp = isMultiplayer();
   const owner = mp && task ? taskOwner(task) : null;
@@ -3705,7 +4020,7 @@ export async function askSmall(system: string, prompt: string, task?: Task): Pro
     if (!login) return '';
     env = providerEnv(p, 'haiku', login.secrets);
   } else {
-    env = providerEnv(p, 'haiku');
+    env = providerEnv(p, 'haiku', fromServer?.env);
   }
   let text = '';
   const ac = new AbortController();

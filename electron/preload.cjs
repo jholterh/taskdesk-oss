@@ -41,9 +41,8 @@ const calls = {
   // update job; Windows and the Linux AppImage update themselves from GitHub Releases (updater.cjs).
   updateNow: () => ipcRenderer.invoke('update:now'),
   ...updateProgress,
-  // Settings › Behavior "Chrome on the right at start".
-  chromeAtStart: () => ipcRenderer.invoke('chrome-at-start:get'),
-  setChromeAtStart: (on) => ipcRenderer.invoke('chrome-at-start:set', !!on),
+  // Settings › General › Server › Change server… (also File › Change Server…): the start page with the address field.
+  changeServer: () => ipcRenderer.invoke('server:change'),
   // A task newly needs the person: the window comes to the front (main.cjs 'window:front'); true when it did.
   bringToFront: () => ipcRenderer.invoke('window:front'),
   // A picture of this window for a bug report (main.cjs 'window:capture'): a JPEG data URL, or null.

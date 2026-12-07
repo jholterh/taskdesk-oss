@@ -32,6 +32,7 @@ import { can, deniedMessage, isAdmin } from './authz.ts';
 import { proposeSplit } from './streams.ts';
 import { readChat, renderChat, searchChat } from './chatlog.ts';
 import { MAX_MS, approveCardCommand, askMacCard, autoBy, computerPlatform, macAutoRuns, macStatus, resolveMac, resultText, runOnMac, waitsForComputer } from './macchannel.ts';
+import { frontingCommand, frontingRefusal } from './macpointer.ts';
 import { type ComputerPlatform, computerName } from '../web/device.ts';
 import { actionLabel, actionNames, actionsHelp, checkAction } from './macactions.ts';
 import { remindAtOf } from '../web/when.ts';
@@ -49,6 +50,7 @@ import { openPrs, prRefs } from './prcheck.ts';
 
 /** Open PRs report_done already turned back once, per task (in memory; a restart only asks once more). */
 const prRefused = new Map<string, Set<string>>();
+import { memoryChanged, memoryMode, memoryOp, whoOf } from './memory.ts';
 import { notDoneWhilePrOpen } from './prompts.ts';
 
 /** What a tool call changes of the running turn: the card it showed, or the done report. */
@@ -136,6 +138,7 @@ async function api(): Promise<Router> {
     import('./routes/sitelogins.ts'),
     import('./routes/passwords.ts'),
     import('./routes/todos.ts'),
+    import('./routes/inbox.ts'),
     import('./routes/issues.ts'),
     import('./routes/whatsapp.ts'),
     import('./routes/channels.ts'),
@@ -145,6 +148,7 @@ async function api(): Promise<Router> {
     import('./routes/update.ts'),
     import('./routes/mesh.ts'),
     import('./routes/reports.ts'),
+    import('./routes/memory.ts'),
   ]);
   for (const m of mods) m.register(r);
   router = r;
@@ -716,6 +720,7 @@ function taskdeskToolDefs(taskId: string, outcome: () => ToolOutcome): ToolDef[]
     ...siteLoginTools(taskId, n),
     ...smsTools(taskId, n),
     ...chatTools(taskId, n),
+    ...memoryTools(taskId, n),
     def('set_title', 'Set the short task title shown in Taskdesk (3-7 words).', { title: z.string() }, async (args) => {
       updateTask(taskId, { title: args.title.slice(0, 90) });
       return text('Title set.');
@@ -731,6 +736,82 @@ export function parseWhen(v: string | undefined, end = false): number | undefine
   const [y, mo, d, h, mi] = m.slice(1).map((x) => (x === undefined ? undefined : Number(x)));
   if (h !== undefined) return new Date(y!, mo! - 1, d!, h, mi).getTime();
   return end ? new Date(y!, mo! - 1, d! + 1).getTime() - 1 : new Date(y!, mo! - 1, d!).getTime();
+}
+
+/** `memory_*`: the person's Taskdesk memory (memory.ts, docs/memory.md), the same store on every engine. Not in
+ *  incognito tasks (they get no taskdesk tools at all) and not when the person turned Taskdesk's memory off or native. */
+function memoryTools(taskId: string, n: string): ToolDef[] {
+  const task0 = getTask(taskId);
+  if (!task0 || task0.incognito) return [];
+  const who = whoOf(task0);
+  if (memoryMode(who.person) !== 'taskdesk') return [];
+  const fail = (e: unknown) => text((e as Error).message, true);
+  return [
+    def(
+      'memory_search',
+      `Search ${n}'s memory (every note, also those not in the index you got): words, best match first, each with its description and a piece of its text. Read a whole note with memory_read.`,
+      { query: z.string().min(1).describe('Words to look for (any order; more matching words rank higher)'), limit: z.number().int().min(1).max(50).optional() },
+      async (a) => {
+        try {
+          const hits = await memoryOp(who, 'search', { query: a.query, limit: a.limit, project: getTask(taskId)?.cwd ?? null });
+          return text(hits.length ? hits.map((h) => `- ${h.name} (${h.type ?? 'note'}${h.updated ? `, ${h.updated}` : ''}): ${h.description}\n  ${h.excerpt}`).join('\n') : 'No note matches. Try other words (both languages, other spellings).');
+        } catch (e) {
+          return fail(e);
+        }
+      },
+    ),
+    def('memory_read', `Read one note of ${n}'s memory in full (its name from the index or memory_search).`, { name: z.string().min(1) }, async (a) => {
+      try {
+        const note = await memoryOp(who, 'get', { name: a.name.replace(/\.md$/, '') });
+        return note ? text(note.text) : text(`No note named ${a.name}. memory_search finds notes by their words.`, true);
+      } catch (e) {
+        return fail(e);
+      }
+    }),
+    def(
+      'memory_save',
+      `Save one fact in ${n}'s memory, which every task and every model of ${n} shares. Use it when ${n} says to remember something, corrects you, confirms a non-obvious way of working, or tells you a lasting fact. One fact per note. Same name = update that note. A near duplicate of another note is refused with its name: update that one instead. Never secrets, never what the repository already records, never what only matters to this conversation.`,
+      {
+        name: z.string().max(60).optional().describe('Short kebab-case name; give an existing name to update that note. Default: made from the description.'),
+        title: z.string().max(80).optional().describe('Title of its index line (default: from the name)'),
+        type: z.enum(['user', 'feedback', 'project', 'reference']).describe(`user: who ${n} is, role, preferences. feedback: how you should work. project: ongoing work, goals, decisions. reference: where something is (URL, dashboard, ticket).`),
+        description: z.string().min(1).max(200).describe('One line that says what the note is and when it matters (agents decide from it whether to read the note)'),
+        body: z.string().min(1).max(4000).describe('The fact itself, in plain words. Dates as absolute dates.'),
+        why: z.string().max(400).optional().describe('feedback and project: the reason (required for them unless the body has a **Why:** line)'),
+        how: z.string().max(400).optional().describe('feedback and project: how to apply it'),
+        this_folder_only: z.boolean().optional().describe('true: the note only matters in this task\'s folder (its project)'),
+        new: z.boolean().optional().describe('true: save even though a similar note exists (it is really another fact)'),
+      },
+      async (a) => {
+        try {
+          const task = getTask(taskId);
+          const r = await memoryOp(who, 'save', {
+            name: a.name, title: a.title, type: a.type, description: a.description, body: a.body, why: a.why, how: a.how, new: a.new,
+            source: `task:${taskId}`,
+            ...(a.this_folder_only !== undefined ? { project: a.this_folder_only ? (task?.cwd ?? null) : null } : {}),
+          });
+          memoryChanged(who);
+          return text(`${r.created ? 'Saved' : 'Updated'} "${r.name}".`);
+        } catch (e) {
+          return fail(e);
+        }
+      },
+    ),
+    def(
+      'memory_forget',
+      `Remove a note from ${n}'s memory that turned out wrong or no longer holds (it goes to the trash; ${n} can bring it back in Settings › Memory).`,
+      { name: z.string().min(1), why: z.string().min(1).max(300).describe(`One sentence for ${n}: why it goes`) },
+      async (a) => {
+        try {
+          const r = await memoryOp(who, 'forget', { name: a.name.replace(/\.md$/, '') });
+          memoryChanged(who);
+          return text(`Forgot "${r.name}".`);
+        } catch (e) {
+          return fail(e);
+        }
+      },
+    ),
+  ];
 }
 
 /** `chat_search`, `chat_read`: the whole assistant chat (chatlog.ts, every messenger), only for the chat task. */
@@ -799,11 +880,15 @@ export function runOnMacTool(taskId: string, n: string, outcome: () => ToolOutco
       secret: z.boolean().optional().describe('true when the output holds a secret: it is neither returned nor stored.'),
       timeout_sec: z.number().int().min(1).max(MAX_MS / 1000).optional().describe('Stop it after this many seconds (default and most: 600).'),
       mac: z.string().max(120).optional().describe(`Which computer, when ${n} has several paired (its name, e.g. "MacBook Pro", or its id); default: the default one. An unknown or unclear name returns the list.`),
+      ...(mac ? { front: z.boolean().optional().describe(`true only when ${n} asked to see a page or app on their screen right now: then \`open <url>\`, \`open -a <browser>\` and AppleScript \`activate\` may bring it to the front. Without it they are refused (cua_mac launch_app with urls opens pages in the background).`) } : {}),
     },
     async (args) => {
       const task = getTask(taskId);
       const person = task?.owner ?? null;
       if (!!args.command === !!args.action) return text('Give either command or action, not both and not neither.', true);
+      // Work on the Mac stays in the background: no browser or app comes to the front unless the person asked for it.
+      const front = mac && args.command && !(args as { front?: boolean }).front ? frontingCommand(args.command) : null;
+      if (front) return text(frontingRefusal(front, n), true);
       const target = resolveMac(person, args.mac);
       if (!target.ok && args.mac) return text(target.error, true);
       let action: Command['action'];
@@ -901,16 +986,18 @@ export function closeQuestionTool(taskId: string, n: string, outcome: () => Tool
 
 // ---------- Mac guard (macguard.ts) ----------
 
-const toldMac = new Map<string, MacGrant['state']>();
+/** The last state (and revision) of each Mac request we told about: a new revision is a new command, asked again. */
+const toldMac = new Map<string, string>();
 const SCOPE_WORD: Record<string, string> = { shell: 'commands and files', session: 'a task session', tools: 'tools (Cua Driver)' };
 onMacGrantChange((g) => {
-  if (toldMac.get(g.id) === g.state) return;
-  toldMac.set(g.id, g.state);
+  const told = `${g.state}:${g.rev ?? 1}`;
+  if (toldMac.get(g.id) === told) return;
+  toldMac.set(g.id, told);
   const task = getTask(g.taskId);
   if (!task) return;
   const what = `the computer (${g.scopes.map((s) => SCOPE_WORD[s] ?? s).join(', ')})`;
   if (g.state === 'pending') {
-    activity(g.taskId, 'access', `Asked for ${what}: ${g.reason}`);
+    activity(g.taskId, 'access', `${(g.rev ?? 1) > 1 ? 'Asked again, for another step,' : 'Asked'} for ${what}: ${g.reason}`);
     void notifyVault(isMultiplayer() ? (task.owner ?? null) : null, 'Use your Mac?', `${task.title}: ${g.reason}`, g.id, 'mac');
     return;
   }
@@ -918,7 +1005,7 @@ onMacGrantChange((g) => {
   if (g.state === 'ended' && g.endedBy === 'used') return;
   const open = g.state === 'active' || g.state === 'covered';
   const reach = g.once ? 'for this step' : g.allTasks || g.state === 'covered' ? `for all tasks until ${hhmm(g.until)}` : `until ${hhmm(g.until)}`;
-  activity(g.taskId, 'access', open ? `Access to ${what} ${reach}, signed on the phone` : g.state === 'denied' ? `Access to ${what} denied on the phone` : g.state === 'expired' ? `Request for ${what} ran out unanswered` : `Access to ${what} ended${g.endedBy === 'phone' ? ' on the phone' : ''}`);
+  activity(g.taskId, 'access', open ? `Access to ${what} ${reach}, signed on the phone` : g.state === 'denied' ? `Access to ${what} denied on the phone` : g.state === 'expired' ? `Request for ${what} closed${g.endedBy === 'task' ? ' with the task' : g.endedBy === 'mac' ? ': the computer is no longer paired' : ''}` : `Access to ${what} ended${g.endedBy === 'phone' ? ' on the phone' : ''}`);
   if (!macGrantWaited(g.id) && (open || g.state === 'denied')) {
     const n = ownerName(task);
     void send(g.taskId, open ? `[Taskdesk: ${n} approved ${what} ${reach}. Try the Mac step again now.]` : `[Taskdesk: ${n} denied the use of the Mac. Do not try another way.]`, 'continue', 'system');
@@ -949,7 +1036,7 @@ onGrantChange((g) => {
     void notifyVault(isMultiplayer() ? g.person || (task.owner ?? null) : null, `${g.mode === 'write' ? 'Write access' : 'Access'} to ${acc?.connector ?? 'a protected connector'}?`, `${g.taskTitle}: ${g.reason} · ${how}, ${g.minutes} min`, g.id).then((n) => console.log(`[vault] ${g.id}: request pushed to ${n} phone(s)`));
     return;
   }
-  const line = g.endedBy === 'team' ? `Access to ${whose}${what} ended: ${name} is no longer on the team` : g.state === 'active' ? `Access to ${whose}${what} until ${hhmm(g.until)}, ${how}, approved on the phone` : g.state === 'denied' ? `Access to ${whose}${what} denied on the phone` : g.state === 'expired' ? `Request for ${whose}${what} ran out unanswered` : g.endedBy === 'error' ? `Access to ${whose}${what} failed on the phone: ${g.error ?? 'unknown error'}` : `Access to ${whose}${what} ended${g.endedBy === 'phone' ? ' on the phone' : g.endedBy === 'restart' ? ' (Taskdesk restarted)' : ''}`;
+  const line = g.endedBy === 'team' ? `Access to ${whose}${what} ended: ${name} is no longer on the team` : g.state === 'active' ? `Access to ${whose}${what} until ${hhmm(g.until)}, ${how}, approved on the phone` : g.state === 'denied' ? `Access to ${whose}${what} denied on the phone` : g.state === 'expired' ? `Request for ${whose}${what} ${g.endedBy === 'replaced' ? 'closed: too many open requests of this task' : 'closed with the task'}` : g.endedBy === 'task' ? `Access to ${whose}${what} ended with the task` : g.endedBy === 'error' ? `Access to ${whose}${what} failed on the phone: ${g.error ?? 'unknown error'}` : `Access to ${whose}${what} ended${g.endedBy === 'phone' ? ' on the phone' : g.endedBy === 'restart' ? ' (Taskdesk restarted)' : ''}`;
   activity(g.taskId, 'access', line);
   // A failed approval on the phone: not a denial.
   if (!waitingTools.has(g.id) && g.state === 'ended' && g.endedBy === 'error') {
@@ -1038,11 +1125,17 @@ onLoginGrantChange((g, change) => {
   }
   if (change !== 'decided' || toldLogin.get(g.id) === g.state) return;
   toldLogin.set(g.id, g.state);
+  // Closed with its task (archived, deleted, handed over): one quiet row, no message that would wake the task.
+  if (g.endedBy === 'task' || g.endedBy === 'replaced') {
+    const head = g.kind === 'change' ? `${g.lines?.[0] ?? 'Change'}: ` : g.kind === 'card' ? `Card for ${sitesText(g)}${g.amount ? ` (${g.amount})` : ''}: ` : `Logins for ${sitesText(g)}: `;
+    activity(g.taskId, 'access', `${head}${g.endedBy === 'replaced' ? 'request replaced by a newer one' : `${g.state === 'expired' ? 'request closed' : 'approval ended'} with the task`}`);
+    return;
+  }
   if (g.kind === 'change') {
     const head = g.lines?.[0] ?? 'Change';
-    const line = g.state === 'approving' ? `${head}: approved${g.by === 'mac' ? ' on the Mac' : ' on the phone'}, ${g.by === 'mac' ? 'the Mac' : 'the phone'} makes it` : g.state === 'denied' ? `${head}: denied` : g.state === 'expired' ? `${head}: ran out` : g.result?.ok ? `${head}: done` : `${head}: failed (${g.result?.error ?? g.error ?? 'unknown'})`;
+    const line = g.state === 'approving' ? `${head}: approved${g.by === 'mac' ? ' on the Mac' : ' on the phone'}, ${g.by === 'mac' ? 'the Mac' : 'the phone'} makes it` : g.state === 'denied' ? `${head}: denied` : g.state === 'expired' ? `${head}: ran out (the Mac stayed away)` : g.result?.ok ? `${head}: done` : `${head}: failed (${g.result?.error ?? g.error ?? 'unknown'})`;
     activity(g.taskId, 'access', line);
-    if (!loginWaited(g.id) && g.state !== 'approving') void send(g.taskId, `[Taskdesk: 1Password change "${head}": ${g.state === 'denied' ? `${name} denied it. Do not try it another way.` : g.state === 'expired' ? 'it ran out (no answer, or the Mac stayed away).' : g.result?.ok ? `done${g.result.item ? ` (item_id ${g.result.item})` : ''}.` : `${g.by === 'phone' ? 'the phone could not make it' : g.by ? 'the Mac could not make it' : 'it could not be made'}: ${g.result?.error ?? g.error ?? 'unknown error'}.`}]`, 'continue', 'system');
+    if (!loginWaited(g.id) && g.state !== 'approving') void send(g.taskId, `[Taskdesk: 1Password change "${head}": ${g.state === 'denied' ? `${name} denied it. Do not try it another way.` : g.state === 'expired' ? 'it ran out (the Mac stayed away).' : g.result?.ok ? `done${g.result.item ? ` (item_id ${g.result.item})` : ''}.` : `${g.by === 'phone' ? 'the phone could not make it' : g.by ? 'the Mac could not make it' : 'it could not be made'}: ${g.result?.error ?? g.error ?? 'unknown error'}.`}]`, 'continue', 'system');
     return;
   }
   const on = (by: string | undefined) => (by === 'mac' ? ' on the Mac' : by === 'phone' ? ' on the phone' : '');
@@ -1053,7 +1146,7 @@ onLoginGrantChange((g, change) => {
       : g.state === 'denied'
         ? `${what} denied${on(g.by)}`
         : g.state === 'expired'
-          ? `Card request for ${sitesText(g)} ran out unanswered`
+          ? `Card request for ${sitesText(g)} closed`
           : g.endedBy === 'used'
             ? `${what} was filled (approval used up)`
             : `${what}: approval ${g.failedOn ? `failed${on(g.failedOn)}` : 'ended'}${g.endedBy === 'error' ? `: ${g.error ?? 'nothing fetched'}` : g.endedBy === 'time' ? ' unused' : on(g.endedBy)}`
@@ -1062,7 +1155,7 @@ onLoginGrantChange((g, change) => {
       : g.state === 'denied'
         ? `Login for ${sitesText(g)} denied${on(g.by)}`
         : g.state === 'expired'
-          ? `Login request for ${sitesText(g)} ran out unanswered`
+          ? `Login request for ${sitesText(g)} closed`
           : `Logins for ${sitesText(g)} ${g.failedOn ? `failed${on(g.failedOn)}` : 'ended'}${g.endedBy === 'phone' || g.endedBy === 'mac' ? on(g.endedBy) : g.endedBy === 'restart' ? ' (Taskdesk restarted)' : g.endedBy === 'error' ? `: ${g.error ?? 'nothing fetched'}` : ''}`;
   activity(g.taskId, 'access', line);
   // A failed approval (Face ID passed, the device could not fetch it): not a denial, the agent may ask again.
@@ -1071,7 +1164,7 @@ onLoginGrantChange((g, change) => {
     return;
   }
   if (!loginWaited(g.id) && (g.state === 'active' || g.state === 'denied'))
-    void send(g.taskId, g.state === 'active' ? (g.kind === 'card' ? `[Taskdesk: ${name} approved the card for ${sitesText(g)}. Call card_fill again now (same card, same submit).]` : `[Taskdesk: ${name} approved the login for ${sitesText(g)}. Call login_fill again now.]`) : g.kind === 'card' ? `[Taskdesk: ${name} denied the payment on ${sitesText(g)}. Do not try another way to pay.]` : `[Taskdesk: ${name} denied the login for ${sitesText(g)}. Do not try another way to sign in there.]`, 'continue', 'system');
+    void send(g.taskId, g.state === 'active' ? (g.kind === 'card' ? `[Taskdesk: ${name} approved the card for ${sitesText(g)}. Call card_fill again now (same card, same amount, same submit).]` : `[Taskdesk: ${name} approved the login for ${sitesText(g)}. Call login_fill again now.]`) : g.kind === 'card' ? `[Taskdesk: ${name} denied the payment on ${sitesText(g)}. Do not try another way to pay.]` : `[Taskdesk: ${name} denied the login for ${sitesText(g)}. Do not try another way to sign in there.]`, 'continue', 'system');
 });
 
 /** `login_fill`, `login_otp`, `login_list`: only for people with password-manager vaults (Taskdesk's own, 1Password, Bitwarden, KeePassXC) for the server browser. */
@@ -1113,7 +1206,7 @@ function siteLoginTools(taskId: string, n: string): ToolDef[] {
     ),
     def(
       'card_fill',
-      `Pay with a credit card from ${n}'s password manager: Taskdesk types the card (name, number, expiry, security code, billing ZIP/address when asked) into the payment form of your server-browser tab, also inside payment iframes (Stripe, Braintree, Adyen, Recurly, …); you never see the number or the code. Every card fill needs ${n}'s approval on the phone or the Mac (Touch ID) for exactly one payment on the tab's site: the call waits up to 90 s; still open, end your turn with one short line and call again (same card, same submit) after Taskdesk says ${n} approved. Open the payment form first (the card fields visible). submit=true lets Taskdesk press the pay button after the fill (shown on the approval); default: you check the form and press pay yourself.`,
+      `Pay with a credit card from ${n}'s password manager: Taskdesk types the card (name, number, expiry, security code, billing ZIP/address when asked) into the payment form of your server-browser tab, also inside payment iframes (Stripe, Braintree, Adyen, Recurly, …); you never see the number or the code. Every card fill needs ${n}'s approval on the phone or the Mac (Touch ID) for exactly one payment on the tab's site: the call waits up to 90 s; still open, end your turn with one short line and call again (same card, same amount, same submit) after Taskdesk says ${n} approved. Open the payment form first (the card fields visible). submit=true lets Taskdesk press the pay button after the fill (shown on the approval); default: you check the form and press pay yourself.`,
       {
         reason: z.string().describe(`One short sentence for ${n}'s approval: what you pay for`),
         item_id: z.string().optional().describe('The card (from card_list) when there are several'),
@@ -1176,7 +1269,7 @@ onSmsChange((r, change) => {
     return;
   }
   if (change === 'used') return;
-  activity(r.taskId, 'access', r.state === 'approved' ? `SMS code for ${r.site} sent from the phone${r.sender ? ` (SMS from ${r.sender})` : ''}` : r.state === 'denied' ? `SMS code for ${r.site} denied` : `SMS code request for ${r.site} ran out`);
+  activity(r.taskId, 'access', r.state === 'approved' ? `SMS code for ${r.site} sent from the phone${r.sender ? ` (SMS from ${r.sender})` : ''}` : r.state === 'denied' ? `SMS code for ${r.site} denied` : r.endedBy === 'task' ? `SMS code request for ${r.site} closed with the task` : r.endedBy === 'replaced' ? `SMS code request for ${r.site} closed: too many open requests of this task` : `SMS code for ${r.site} not typed in time (it holds 5 minutes)`);
   if (smsWaited(r.id)) return;
   if (r.state === 'approved') void send(r.taskId, `[Taskdesk: ${name} sent the SMS code for ${r.site}. Call sms_code again now (the code page open); it holds for 5 minutes.]`, 'continue', 'system');
   else if (r.state === 'denied') void send(r.taskId, `[Taskdesk: ${name} denied the SMS code for ${r.site}. Do not try another way to get it.]`, 'continue', 'system');

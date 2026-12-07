@@ -55,6 +55,20 @@ test('outside the Mac: no local service to wait for, the page asks for the serve
   assert.equal(c.pageState({ url: 'http://127.0.0.1:5270', reason: { kind: 'starting' } }).ask, false);
 });
 
+test('Change Server…: every computer, the Mac too, gets the address field and a Cancel', () => {
+  for (const mac of [true, false]) {
+    const s = c.pageState({ url: 'https://taskdesk.example.com', reason: { kind: 'starting' }, mac, changing: true });
+    assert.equal(s.kind, 'noservice');
+    assert.equal(s.ask, true);
+    assert.equal(s.cancel, true);
+    assert.equal(s.server, 'https://taskdesk.example.com');
+    const page = decodeURIComponent(c.offlinePage(s).split(',')[1]);
+    assert.ok(page.includes('id="c"') && page.includes('Cancel'));
+  }
+  // The normal start page has no Cancel.
+  assert.equal(c.pageState({ url: 'http://127.0.0.1:5270', reason: { kind: 'starting' }, mac: false }).cancel, false);
+});
+
 test('on a Mac with its own service, a server that is down offers "Use this Mac"', () => {
   const server = 'https://host.tailXXXX.ts.net';
   for (const reason of [{ kind: 'error', status: 502 }, { kind: 'unreachable' }, { kind: 'offline' }]) {
@@ -69,4 +83,23 @@ test('on a Mac with its own service, a server that is down offers "Use this Mac"
   assert.equal(c.pageState({ url: 'http://127.0.0.1:5270', reason: { kind: 'starting' }, privateSide: true }).useMac, false);
   assert.equal(c.pageState({ url: server, reason: { kind: 'unreachable' }, mac: false, privateSide: true }).useMac, false);
   assert.equal(c.pageState({ url: server, reason: { kind: 'unreachable' } }).useMac, false);
+});
+
+test('a server on the Taskdesk network: never "starting", names the server, not the proxy', () => {
+  const mesh = { control: 'https://mesh.example.com', target: 'taskdesk.mesh.internal:80', port: 31234 };
+  const url = 'http://127.0.0.1:31234';
+  assert.deepEqual(c.reasonOf({ url, online: true, mesh: true }), { kind: 'unreachable' });
+  assert.deepEqual(c.reasonOf({ url, online: false, mesh: true }), { kind: 'offline' });
+  const s = c.pageState({ url, reason: { kind: 'unreachable' }, mac: false, mesh });
+  assert.equal(s.kind, 'meshdown');
+  assert.doesNotMatch(s.body, /Tailscale/);
+  assert.equal(s.host, 'taskdesk.mesh.internal');
+  assert.equal(s.local, false);
+  assert.equal(s.mesh, true);
+  // The Mac shows the field only when asked (Change Server…, a join link).
+  assert.equal(c.pageState({ url, reason: { kind: 'starting' }, mac: true }).ask, false);
+  assert.equal(c.pageState({ url, reason: { kind: 'starting' }, mac: true, ask: true }).ask, true);
+  assert.match(c.offlinePage(s), /join%20code|taskdesk%3A%2F%2Fjoin/);
+  // The network is down: the Mac's own Taskdesk is still there.
+  assert.equal(c.pageState({ url, reason: { kind: 'unreachable' }, mesh, privateSide: true }).useMac, true);
 });
