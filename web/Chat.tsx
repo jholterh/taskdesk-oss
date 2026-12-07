@@ -1,7 +1,7 @@
 // The conversation of one task, laid out like Claude Code desktop.
 import { withFace } from "./botface.ts";
 import { deferSend, RefChips, useAttachments } from "./Attach.tsx";
-import { deleteRef, dropRef, insertRef, parseFileLine, refParts } from "./imagerefs.ts";
+import { deleteRef, dropRef, goneRefs, insertRef, parseFileLine, refParts } from "./imagerefs.ts";
 import { useVoice, VoiceBar, VoiceHead, VoiceMic, isVoiceKey } from "./Voice.tsx";
 import type { Recording } from "./voice.ts";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -1655,6 +1655,7 @@ export function Chat(props: {
 
   const { composing, onOpenComposer } = props;
   const [titleOpen, setTitleOpen] = useState(false);
+  const prevDraft = useRef(draft);
   // An image added puts "[image #n]" in at the cursor (or at the end), a removed one takes it out (imagerefs.ts).
   const files = useAttachments({
     onImage: (n) => {
@@ -1671,8 +1672,18 @@ export function Chat(props: {
         if (el && caret >= 0 && document.activeElement === el) el.setSelectionRange(caret, caret);
       });
     },
-    onImageRemoved: (n) => setDraft((cur) => dropRef(cur, n)),
+    onImageRemoved: (n) => {
+      // The labels after it move down by one: that is no deletion by hand, so the baseline moves with them.
+      prevDraft.current = dropRef(prevDraft.current, n);
+      setDraft((cur) => dropRef(cur, n));
+    },
   });
+  // A label deleted from the text (select and delete, cut) takes its image out of the strip above, like its X does.
+  useEffect(() => {
+    const gone = goneRefs(prevDraft.current, draft);
+    prevDraft.current = draft;
+    if (gone.length) files.removeImages(gone);
+  }, [draft]); // eslint-disable-line react-hooks/exhaustive-deps
   // Dropped or pasted files need the reply box, so it opens for them.
   useEffect(() => {
     if (files.items.length && !composing) onOpenComposer();

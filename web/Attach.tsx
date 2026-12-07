@@ -56,6 +56,24 @@ export function useAttachments(hooks: RefHooks = {}) {
       return list.filter((x) => x.key !== key);
     });
   };
+  /** Images whose label was deleted from the text: their tiles go too (several at once, highest number first). */
+  const removeImages = (ns: number[]) => {
+    const images = items.filter((x) => x.preview);
+    const keys = new Set<string>();
+    for (const n of ns) if (images[n - 1]) keys.add(images[n - 1].key);
+    if (!keys.size) return;
+    setOpen(null);
+    imageCount.current = Math.max(0, imageCount.current - keys.size);
+    for (const n of ns) if (images[n - 1]) hooksRef.current.onImageRemoved?.(n);
+    setItems((list) =>
+      list.filter((it) => {
+        if (!keys.has(it.key)) return true;
+        if (it.preview) URL.revokeObjectURL(it.preview);
+        uploads.current.delete(it.key);
+        return false;
+      }),
+    );
+  };
   const clear = () => {
     setOpen(null);
     imageCount.current = 0;
@@ -176,7 +194,7 @@ export function useAttachments(hooks: RefHooks = {}) {
   const overlay = dragging ? <div className="drop-overlay">Drop files to attach</div> : null;
 
   const previews = images.map((it) => it.preview!);
-  return { add, items, ready, uploading, compose, settled, clear, dropProps, onPaste, pick, picker, chips, overlay, previews };
+  return { add, items, ready, uploading, compose, settled, clear, removeImages, dropProps, onPaste, pick, picker, chips, overlay, previews };
 }
 
 /**
