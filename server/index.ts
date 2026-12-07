@@ -39,7 +39,7 @@ import { getPerson, isMultiplayer, listPeople, personByLogin } from './people.ts
 import { asPerson } from './settings.ts';
 import { MCP_TOKEN_HEADER, canAttachTerminal, isAdmin, mcpAllowed, visibleTo } from './authz.ts';
 import { DEMO, DIST, Router, allowedHost, allowedOrigin, json, markSocketConn, readBody, requestHost, requestUrl, viaSocket } from './routes/router.ts';
-import { serveMedia, sendMedia } from './routes/media.ts';
+import { serveArtifact, serveMedia, sendMedia } from './routes/media.ts';
 import * as tasks from './routes/tasks.ts';
 import * as accounts from './routes/accounts.ts';
 import * as connectors from './routes/connectors.ts';
@@ -221,6 +221,10 @@ const onRequest: http.RequestListener = (req, res) => {
   }
   if (url.pathname === '/media') {
     serveMedia(ctx, req, res, url);
+    return;
+  }
+  if (url.pathname.startsWith('/artifact/')) {
+    serveArtifact(ctx, req, res, url);
     return;
   }
   if (url.pathname.startsWith('/oauth/cb/') || url.pathname.startsWith('/oauth/google/')) {

@@ -3,6 +3,8 @@
 
 import type { ChatEvent, Command, RemindFrom, Task } from "./api.ts";
 import { ArtifactCards, artifactsIn } from "./Artifact.tsx";
+import { ArtifactView } from "./ArtifactView.tsx";
+import { cardOptionFor } from "./artifacts.ts";
 import { useEffect, useRef } from "react";
 import { archiveLabel } from "./view.ts";
 import {
@@ -222,6 +224,21 @@ function DockAsk({ p, ask }: { p: DockProps; ask: AskEv }) {
           </div>
         )}
         <MediaList paths={mediaOf(ask)} />
+        {ask.artifact && (
+          <ArtifactView
+            key={`${ask.artifact.name}-${ask.artifact.version}`}
+            a={ask.artifact}
+            onChoose={
+              // Only when the card's options are the designs (the agent may have asked something else about the page).
+              ask.artifact.options?.some((_, i) => cardOptionFor(ask.options, ask.artifact!, i))
+                ? (i) => {
+                    const o = cardOptionFor(ask.options, ask.artifact!, i);
+                    if (o) p.onPick(o.reply || o.label, ask.id, note);
+                  }
+                : null
+            }
+          />
+        )}
         <ArtifactCards items={artifactsIn(ask.links, ask.question, ask.context)} />
         {opts.length > 0 && (
           <div className="dock-opts">

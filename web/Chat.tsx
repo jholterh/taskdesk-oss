@@ -20,6 +20,8 @@ import {
 } from "./api.ts";
 import { remindAtOf, whenText } from "./when.ts";
 import { ArtifactCards, artifactsIn, isArtifact } from "./Artifact.tsx";
+import { ArtifactView } from "./ArtifactView.tsx";
+import { chosenDesign, pickText } from "./artifacts.ts";
 import { I } from "./icons.tsx";
 import { isServerMode } from "./mode.ts";
 import { linkChoice, openLinkAs, previewLink } from "./links.ts";
@@ -822,6 +824,13 @@ export function AskCard({
             );
           })}
         </div>
+      )}
+      {ev.artifact && (
+        <ArtifactView
+          a={ev.artifact}
+          onChoose={null}
+          chosen={answer?.picked.length ? chosenDesign(ev.options, ev.artifact, ev.options[answer.picked[0]]?.reply || ev.options[answer.picked[0]]?.label) : null}
+        />
       )}
       <MediaList paths={mediaOf(ev)} />
       <ArtifactCards items={artifactsIn(ev.links, ev.question, ev.context)} />
@@ -1872,6 +1881,26 @@ export function Chat(props: {
           {ev.text}
         </div>
       );
+    case "artifact": {
+      const a = ev.artifact;
+      // The open card shows this very page (with the designs as its options): here only a line that points to it.
+      const onCard = dock.asks[0]?.artifact;
+      if (live && onCard && onCard.name === a.name && onCard.version === a.version)
+        return (
+          <div key={ev.id} className="sysline">
+            {a.title} · v{a.version} · in the card below
+          </div>
+        );
+      const asReplies = (a.options ?? []).map((o, i) => ({ label: o.label, reply: pickText(a, i) }));
+      const sent = (events ?? []).find((e) => e.at > ev.at && e.kind === "user" && e.by === "person" && asReplies.some((r) => e.text.startsWith(r.reply)));
+      const chosen = sent && sent.kind === "user" ? chosenDesign(asReplies, a, sent.text) : null;
+      const can = live && !!a.options?.length;
+      return (
+        <div key={ev.id} className="msg-agent-wrap" data-ev={ev.id}>
+          <ArtifactView a={a} chosen={chosen} onChoose={can ? (i) => void props.onReply(pickText(a, i), "continue") : null} />
+        </div>
+      );
+    }
     case "error":
       return (
         <div key={ev.id} className="note danger">

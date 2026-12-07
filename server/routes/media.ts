@@ -7,10 +7,11 @@ import { pipeline } from 'node:stream';
 import type { Ctx } from '../ctx.ts';
 import type { Router } from './router.ts';
 import { allowedHost, json, route } from './router.ts';
-import { DATA_DIR } from '../store.ts';
-import { personHome } from '../authz.ts';
+import { DATA_DIR, getTask } from '../store.ts';
+import { can, personHome } from '../authz.ts';
 import { isMultiplayer, listPeople } from '../people.ts';
 import { voiceAudio } from '../voice.ts';
+import { PAGE_CSP, pageHtml, parseArtifactPath } from '../artifacts.ts';
 
 const UPLOAD_LIMIT = 50 * 1024 * 1024;
 
@@ -118,4 +119,32 @@ export function sendMedia(req: http.IncomingMessage, res: http.ServerResponse, u
   }
   res.writeHead(200, { 'content-type': type, 'accept-ranges': 'bytes', 'content-length': size });
   pipeline(fs.createReadStream(file), res, () => {});
+}
+
+/** A design page an agent published (artifacts.ts), for the sandboxed frame in the chat: only for someone who may
+ *  read the task, only same-origin or opened directly, always with the page's own sandbox (CSP). */
+export function serveArtifact(ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+  const site = req.headers['sec-fetch-site'];
+  const at = parseArtifactPath(url.pathname);
+  const task = at ? getTask(at.task) : undefined;
+  if (!allowedHost(req) || (site && site !== 'same-origin' && site !== 'none') || !at || !task || !can(ctx, task, 'read')) {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+  const html = pageHtml(at.task, at.name, at.version, at.page);
+  if (html === null) {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8',
+    'content-security-policy': PAGE_CSP,
+    'x-content-type-options': 'nosniff',
+    'referrer-policy': 'no-referrer',
+    // A version never changes, but the runtime in front of it may (a Taskdesk update): ask again each time.
+    'cache-control': 'private, no-cache',
+  });
+  res.end(html);
 }

@@ -23,12 +23,13 @@ import { asPerson, getSettings, userName } from './settings.ts';
 import { isServer, sudoBlocked } from './mode.ts';
 import { Router } from './routes/router.ts';
 import { type AskEv, sudoCardError } from './asks.ts';
-import { type ChatEvent, type Command, type Link, type NextStep, type Option, type Task, type Todo, addEvent, addPreview, broadcast, getEvents, getTask, listTasks, patchEvent, updateTask } from './store.ts';
+import { DATA_DIR, type ChatEvent, type Command, type Link, type NextStep, type Option, type Task, type Todo, addEvent, addPreview, broadcast, getEvents, getTask, listTasks, patchEvent, updateTask } from './store.ts';
 import { approvedOption, parseApproval } from './approval.ts';
 import { closableAsks, closeAsk, nameJobs, nextCron, openAsks, orchestrate, placeMedia, send } from './runner.ts';
 import { GATE_MIN_GAP, jobConnectors, minGap } from './schedgate.ts';
 import { workText } from './worklist.ts';
-import { can, deniedMessage, isAdmin } from './authz.ts';
+import { can, deniedMessage, isAdmin, personHome } from './authz.ts';
+import { ASPECTS, type ArtifactRef, type Aspect, latestVersion, pageProblem, pickReply, readRef, saveVersion, slugOf, validName } from './artifacts.ts';
 import { proposeSplit } from './streams.ts';
 import { readChat, renderChat, searchChat } from './chatlog.ts';
 import { MAX_MS, approveCardCommand, askMacCard, autoBy, computerPlatform, macAutoRuns, macStatus, resolveMac, resultText, runOnMac, waitsForComputer } from './macchannel.ts';
@@ -292,6 +293,10 @@ function taskdeskToolDefs(taskId: string, outcome: () => ToolOutcome): ToolDef[]
           .optional()
           .describe(`Commands ${n} runs in the embedded terminal, one by one. The card stays open until all of them ran with exit code 0; then you get one message with all results (no output of secret commands). A card with options stays open for them.`),
         media: mediaSchema,
+        artifact: z
+          .string()
+          .optional()
+          .describe(`The name of a design page you published with publish_artifact (its newest version): the card shows the page, and when you give no options its designs become the options (${n} can also pick with the page's own "Choose this").`),
         approval: z
           .object({
             url: z.string().describe('The approval page (https), e.g. the production guard\'s link with the request id.'),
@@ -328,13 +333,21 @@ function taskdeskToolDefs(taskId: string, outcome: () => ToolOutcome): ToolDef[]
         const approval = args.approval === undefined ? null : parseApproval(args.approval);
         if (typeof approval === 'string') return text(`${approval} Call ask_user again.`, true);
         const approvalOption = approval ? [approvedOption(n)] : [];
+        let design: ArtifactRef | null = null;
+        if (args.artifact) {
+          const v = latestVersion(taskId, args.artifact);
+          design = v === null ? null : readRef(taskId, args.artifact, v);
+          if (!design) return text(`There is no published page "${args.artifact}" in this task. Publish it with publish_artifact first, then call ask_user again.`, true);
+        }
+        const designOptions: Option[] = !args.options?.length && design?.options ? design.options.map((o, i) => ({ label: o.label, reply: pickReply(design!, i), ...(o.summary ? { description: o.summary } : {}) })) : [];
         const ev = addEvent(taskId, {
           kind: 'ask',
           question: args.question,
           context: args.context,
           ...(login ? { browser: login } : {}),
           ...(approval ? { approval } : {}),
-          options: [...approvalOption, ...loginOption, ...((args.options ?? []) as Option[])],
+          options: [...approvalOption, ...loginOption, ...((args.options ?? []) as Option[]), ...designOptions],
+          ...(design ? { artifact: design } : {}),
           ...(args.multi ? { multi: true } : {}),
           ...(args.input ? { input: { ...(args.input.placeholder ? { placeholder: args.input.placeholder } : {}) } } : {}),
           links: (args.links ?? []) as Link[],
@@ -368,6 +381,57 @@ function taskdeskToolDefs(taskId: string, outcome: () => ToolOutcome): ToolDef[]
           : '';
         const watch = approval?.check ? ` Taskdesk asks ${approval.check} every few seconds and sends you a message as soon as it answers 2xx (the card then closes by itself).` : approval ? ` There is no \`check\` address, so nothing closes the card by itself: when you see the approval went through, close the card with close_question.` : '';
         return text(`Shown to ${n}. End your turn now. Their answer comes as the next message.${watch}${replaced}`);
+      },
+    ),
+    def(
+      'publish_artifact',
+      `Show ${n} a design page in the chat, like an artifact in Conductor or claude.ai: one self-contained HTML page, or a design choice of 2–9 options (one page each) that ${n} clicks through as tabs, each with its notes, and picks with "Choose this". Use it for every mockup, design proposal, diagram, report or comparison ${n} should see or decide on. Write each page as one HTML file in your home or the task's folder (for example ~/.taskdesk/artifacts/<name>/1.html, not inside a repository): CSS and JavaScript inline, images as data: URLs, libraries only from https://esm.sh, fonts from Google Fonts; the page is sandboxed (no fetch, links, forms or frames). Taskdesk's colors are CSS variables you may use (--background, --foreground, --card, --muted, --muted-foreground, --border, --primary, --primary-foreground, --success, --warning, --destructive, --radius, --font-sans; they follow light and dark mode); <meta name="taskdesk-theme" content="none"> turns them off, e.g. for a mockup of another product. For a choice, make each option a realistic mockup of the real screen with real-looking data (a browser frame with the product's address, the real navigation), not a sketch, and fill summary, pros, cons and effort: Taskdesk shows them next to it. A page may call taskdesk.choose("<option label>") itself. Publishing again under the same name makes a new version. Then, to let ${n} decide, call ask_user with artifact: "<name>" (the designs become the options).`,
+      {
+        title: z.string().describe('The heading, e.g. "Usage display: 5 designs".'),
+        subtitle: z.string().optional().describe('One line under the heading: the sample data or what the designs share.'),
+        name: z.string().optional().describe('Short id of lowercase letters, digits and hyphens (default: from the title). The same name again publishes a new version.'),
+        path: z.string().optional().describe('One page: the absolute path of its .html file. Leave out when you give options.'),
+        options: z
+          .array(
+            z.object({
+              label: z.string().describe('Tab and button text, 1-5 words'),
+              path: z.string().describe("Absolute path of this design's .html file"),
+              summary: z.string().optional().describe('1-3 sentences: the idea of this design'),
+              pros: z.array(z.string()).optional().describe('Strengths, short'),
+              cons: z.array(z.string()).optional().describe('Weaknesses, short'),
+              effort: z.string().optional().describe('Effort to build it, one sentence'),
+            }),
+          )
+          .min(2)
+          .max(9)
+          .optional()
+          .describe('A design choice: 2–9 designs, recommended first.'),
+        aspect: z.enum(ASPECTS as [Aspect, ...Aspect[]]).optional().describe('The frame in the chat: "auto" (default: as tall as the page) or a fixed shape.'),
+      },
+      async (args) => {
+        const t = getTask(taskId);
+        if (!t) return text('This task is gone.', true);
+        const files = args.options?.length ? args.options.map((o) => o.path) : args.path ? [args.path] : [];
+        if (!files.length) return text('Give either `path` (one page) or `options` (2–9 designs, each with its own path).', true);
+        const name = args.name?.trim() || slugOf(args.title);
+        if (!validName(name)) return text(`"${name}" is not a valid name: lowercase letters, digits and hyphens, at most 48.`, true);
+        const placed = await placeMedia(taskId, files);
+        const owner = multi && t.owner ? getPerson(t.owner) : undefined;
+        const roots = [owner ? personHome(owner) : os.homedir(), ...(t.cwd ? [t.cwd] : []), path.join(DATA_DIR, 'uploads')];
+        const bad = placed.map((f) => pageProblem(f, roots)).filter(Boolean);
+        if (bad.length) return text(`${bad.join(' ')} Fix it and call publish_artifact again.`, true);
+        const ref = saveVersion({
+          task: taskId,
+          name,
+          title: args.title,
+          subtitle: args.subtitle,
+          aspect: args.aspect,
+          files: placed,
+          options: args.options?.map(({ path: _p, ...o }) => o),
+        });
+        addEvent(taskId, { kind: 'artifact', artifact: ref });
+        const pick = ref.options ? ` To let ${n} pick one, call ask_user with artifact: "${name}" and end your turn (the designs become the card's options).` : '';
+        return text(`Published "${ref.title}" as ${name} v${ref.version}; it shows in the chat now.${pick} To change it, edit the page(s) and publish again under the same name.`);
       },
     ),
     closeQuestionTool(taskId, n, outcome),

@@ -3273,3 +3273,53 @@ details[open] > summary:not(:has(svg))::before { transform: rotate(90deg); }
 .ib-agent .bot-tiles { display: none; }
 .ib-style-text .ib-profile { white-space: normal; }
 .ib-profile p { margin: 0 0 6px; }
+/* Design pages (web/ArtifactView.tsx): an agent's published page, or its designs as tabs with notes and Choose. */
+.design { display: flex; flex-direction: column; gap: 10px; margin: 8px 0 12px; padding: 14px 16px 16px; border-radius: var(--radius-md); background: var(--surface); box-shadow: var(--shadow-card); min-width: 0; }
+.dock .design { box-shadow: 0 0 0 1px var(--line); margin: 4px 0 8px; }
+.design-head { display: flex; align-items: flex-start; gap: 8px; }
+.design-titles { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.design-title { display: flex; align-items: center; gap: 8px; font-size: var(--fs-base); font-weight: 600; color: var(--ink); }
+.design-ver { font-size: var(--fs-2xs); font-weight: 500; color: var(--ink-faint); padding: 1px 6px; border-radius: 99px; background: var(--surface-strong); }
+.design-sub { font-size: var(--fs-sm); color: var(--ink-muted); line-height: 1.45; }
+.design-tabs { display: flex; gap: 2px; overflow-x: auto; border-bottom: 1px solid var(--line); scrollbar-width: none; }
+.design-tab { display: inline-flex; align-items: center; gap: 8px; flex: none; padding: 8px 12px 9px; border: 0; background: none; font: inherit; font-size: var(--fs-md); color: var(--ink-muted); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
+.design-tab:hover { color: var(--ink); }
+.design-tab.on { color: var(--ink); font-weight: 600; border-bottom-color: var(--ink); }
+.design-n { display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 99px; font-size: var(--fs-2xs); font-weight: 600; color: var(--ink-muted); background: var(--surface-strong); }
+.design-n svg { width: 12px; height: 12px; }
+.design-tab.on .design-n { background: var(--action); color: var(--on-action); }
+.design-tab.chosen .design-n { background: var(--add); color: #fff; }
+.design-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; }
+.design-body.with-notes { grid-template-columns: minmax(0, 1fr) minmax(200px, 260px); }
+.design-frame { position: relative; min-width: 0; border-radius: var(--radius-sm); overflow: hidden; box-shadow: 0 0 0 1px var(--line); background: var(--bg); }
+.design-frame iframe { display: block; width: 100%; height: 100%; border: 0; background: transparent; }
+.design-frame iframe[hidden] { display: none; }
+.design-notes { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-sm); color: var(--ink-muted); line-height: 1.5; min-width: 0; }
+.design-notes h4 { margin: 8px 0 0; font-size: var(--fs-2xs); font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-faint); }
+.design-summary { margin: 0; color: var(--ink); }
+.design-effort { margin: 0; }
+.design-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 4px; }
+.design-list li { position: relative; padding-left: 16px; color: var(--ink); }
+.design-list li::before { position: absolute; left: 0; font-weight: 600; }
+.design-list.pros li::before { content: "+"; color: var(--add); }
+.design-list.cons li::before { content: "–"; color: var(--del); }
+.design-choose { margin-top: 12px; justify-content: center; }
+.design-was { margin-top: 12px; display: inline-flex; align-items: center; gap: 6px; color: var(--add); font-weight: 600; }
+@media (max-width: 760px) { .design-body.with-notes { grid-template-columns: minmax(0, 1fr); } }
+/* Full screen: the whole window, the page fills what the head and tabs leave. */
+.design-full { position: fixed; inset: 0; z-index: 400; background: var(--bg); display: flex; }
+.design-full .design { flex: 1; margin: 0; border-radius: 0; box-shadow: none; padding: 16px 24px 20px; background: var(--bg); min-height: 0; }
+.design-full .design-head { padding-left: var(--mac-buttons); }
+.design-full .design-body { flex: 1; min-height: 0; }
+.design-full .design-body.with-notes { grid-template-columns: minmax(0, 1fr) 300px; }
+.design-full .design-frame { height: 100%; }
+.design-full .design-notes { overflow: auto; }
+.electron .design-full .design-head { -webkit-app-region: drag; }
+.electron .design-full .design-head > * { -webkit-app-region: no-drag; }
+.design-scaled { width: 100%; height: 100%; }
+/* Inline the notes go below the page (the page needs the chat's whole width); side by side only full screen. */
+.design:not(.full) .design-body.with-notes { grid-template-columns: minmax(0, 1fr); }
+.design:not(.full) .design-notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); column-gap: 20px; row-gap: 4px; align-items: start; }
+.design:not(.full) .design-notes > .design-summary { grid-column: 1 / -1; }
+.design:not(.full) .design-notes > .design-sec { display: flex; flex-direction: column; gap: 4px; }
+.design:not(.full) .design-notes > .design-choose, .design:not(.full) .design-notes > .design-was { grid-column: 1 / -1; justify-self: start; margin-top: 8px; }
