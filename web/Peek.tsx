@@ -25,7 +25,8 @@ function openCard(events: ChatEvent[]): Open | null {
   }
   return null;
 }
-const plain = (s: string) => s.replace(/[*_`#>]/g, "").replace(/\s+/g, " ").trim();
+// Markdown marks out (emphasis, code, heading and quote marks at a line start); a "#channel" in the text stays.
+const plain = (s: string) => s.replace(/^\s*(#{1,6}|>)\s+/gm, "").replace(/[*_`]/g, "").replace(/\s+/g, " ").trim();
 
 export function Peek({ tasks, selected, now, onOpen, flash }: { tasks: Task[]; selected: string | null; now: number; onOpen: (id: string) => void; flash: (text: string) => void }) {
   const [away, setAway] = useState<Set<string>>(() => new Set());
