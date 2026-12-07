@@ -38,6 +38,7 @@ import { activity, byOf, refOf } from '../activity.ts';
 import { botFrom, LEVELS, raisesBudget } from '../bots.ts';
 import { declineHandover, handoverOffer, takeHandover } from '../handover.ts';
 import { remindAtOf } from '../../web/when.ts';
+import { priorityFor, priorityLeft } from '../../web/priority.ts';
 import { claimVoice, joinVoice, voiceOf, voiceResult, voiceTask } from '../voice.ts';
 
 /** What a request to /api/tasks/<id>/<action> does, for authz.ts. */
@@ -147,6 +148,8 @@ function actionOf(method: string, action: string | undefined, body: Record<strin
     case 'terminal':
     case 'open-claude':
       return action;
+    case 'priority': // how the task reaches its person (pinned, pop-up, push): like a reminder
+      return 'remind';
     case 'context': // the task's context window: like a model change
     case 'compact': // compacting the session: a message into it
       return 'model';
@@ -822,6 +825,15 @@ export function register(router: Router) {
             void send(task.id, `${userName()} moved this task to ${modelLabel(p, model)} after the usage limit. Continue where you stopped.`, 'continue', 'system');
           }
           return json(res, 200, { ok: true });
+        }
+        if (action === 'priority') {
+          // Priority on (optionally for `minutes`) or off: pinned at the top, a pop-up over other tasks, time-sensitive push.
+          const on = body.on !== false;
+          const value = on ? priorityFor(body.minutes) : null;
+          updateTask(task.id, { priority: value });
+          const left = value?.until ? ` for ${priorityLeft({ priority: value })}` : '';
+          activity(task.id, 'priority', on ? `Priority${left}: pinned at the top, its questions pop up` : 'Priority off', { by: byOf(ctx, task.id) });
+          return json(res, 200, { ok: true, priority: value });
         }
         if (action === 'context') {
           // `full`: the model's whole 1M window for this task; `default` (or anything else): back to 400k.

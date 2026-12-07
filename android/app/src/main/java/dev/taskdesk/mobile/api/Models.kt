@@ -32,7 +32,11 @@ data class TaskItem(
     /** The open to-dos of the newest done card (server Task.openTodos): the To-dos page lists them too. */
     val openTodos: List<OpenTodo>? = null,
     val owner: String? = null,
+    /** Priority (server Task.priority, ms epoch): pinned at the top, an amber bolt, its cards push as urgent. Active
+     *  while `until` is null or ahead (`isPriority`, Priority.kt). */
+    val priority: PriorityMark? = null,
 ) : ViewTask {
+    @Serializable data class PriorityMark(val at: Double = 0.0, val until: Double? = null)
     @Serializable data class OpenTodo(val i: Int = 0, val text: String = "", val due: String? = null, val group: String? = null, val agentTask: String? = null)
     @Serializable data class Route(val pick: String? = null)
     @Serializable data class Workflow(val jobs: List<Job> = emptyList()) {
@@ -46,6 +50,7 @@ data class TaskItem(
     /** The lists sort by it, newest on top: a task keeps its place while it stays in a list. */
     val listTime: Double get() = viewAt ?: updatedAt
     val archivedTime: Double get() = archivedAt ?: updatedAt
+    fun isPriority(now: Double = System.currentTimeMillis().toDouble()): Boolean = dev.taskdesk.mobile.Priority.isOn(priority, now)
     val folderName: String get() = if (incognito == true) "Incognito" else cwd.trimEnd('/').substringAfterLast('/')
 
     val pendingLabel: String?
