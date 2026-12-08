@@ -33,7 +33,7 @@ Clone this repo anywhere (for example `~/Source/taskdesk`) and run:
 ./scripts/install.sh
 ```
 
-Taskdesk does not run from that clone: the installer makes its own copy in `~/.taskdesk/app` (a clone on the trunk of origin, `scripts/update-mac.sh`) and installs from there, so branches and edits in your clone never change what runs. The launchd job `dev.taskdesk.update` updates the copy every 5 minutes (only merged code; the open app shows "New version ready" top right; an update that restarts the service waits up to 10 min for a moment without a running agent session; log `~/.taskdesk/update.log`). Update now: Taskdesk › Update Now in the menu bar, or `./scripts/update-mac.sh`. Developing Taskdesk itself: `TASKDESK_INSTALL_HERE=1 ./scripts/install.sh` runs your clone instead (live reload; the hourly update is then off until you run `update-mac.sh` again). `TASKDESK_AUTO_UPDATE=0` keeps the job off.
+Taskdesk does not run from that clone: the installer makes its own copy in `~/.taskdesk/app` (a clone on the trunk of origin, `scripts/update-mac.sh`) and installs from there, so branches and edits in your clone never change what runs. The launchd job `dev.taskdesk.update` updates the copy every 5 minutes (only merged code; the open app shows "New version ready" top right; an update that restarts the service waits up to 10 min for a moment without a running agent session; log `~/.taskdesk/update.log`). Update now: Taskdesk › Update Now in the menu bar, or `./scripts/update-mac.sh`. Developing Taskdesk itself: `TASKDESK_INSTALL_HERE=1 ./scripts/install.sh` runs your clone instead (live reload; the update job is then off until you run `update-mac.sh` again). `TASKDESK_AUTO_UPDATE=0` keeps the job off.
 
 It checks the tools above, builds the UI, starts the background service (launchd job `dev.taskdesk.service`, http://127.0.0.1:5270), installs `~/Applications/Taskdesk.app` and links the `ui-walkthrough` skill to `~/.claude/skills/ui-walkthrough` (with Playwright's Chromium). Read its output: every line with `!` or `✗` is a step for you.
 
@@ -115,7 +115,7 @@ Check: `⇧A` shows the provider without "Not ready", and a small task on it end
 
 Building it with your own Apple team, step by step (free or paid, push optional): [docs/iphone.md](docs/iphone.md). The details:
 
-`ios/` holds a SwiftUI app for the iPhone and the iPad: the task lists (Needs input, Working, Reminders, Archive), the chat with question and done cards (answer buttons, links, walkthrough videos), replies, new tasks, stop/resume, remind and archive. It reaches the service over **Tailscale only**: the service opens a second listener on the Mac's Tailscale address, port 5272 (`TASKDESK_MOBILE_PORT`; `TASKDESK_MOBILE=0` turns it off), with a token in `~/.taskdesk/mobile-token`. It never listens on other addresses, and it opens only the calls the app needs (no terminals, commands, accounts or settings).
+`ios/` holds a SwiftUI app for the iPhone and the iPad: the task lists (Active, Later, Archive, Flows and To-dos), the chat with question and done cards (answer buttons, links, walkthrough videos), replies, new tasks, stop/resume, remind and archive. It reaches the service over **Tailscale only**: the service opens a second listener on the Mac's Tailscale address, port 5272 (`TASKDESK_MOBILE_PORT`; `TASKDESK_MOBILE=0` turns it off), with a token in `~/.taskdesk/mobile-token`. It never listens on other addresses, and it opens only the calls the app needs (no terminals, commands, accounts or settings).
 
 **TestFlight (no Mac needed; only for a team that runs its own App Store Connect setup, else build it yourself as below):** every merge to master that touches `ios/` builds the app in the cloud (`.github/workflows/testflight.yml`, also by hand: `gh workflow run testflight.yml`) and uploads it to TestFlight. Everyone on the Apple developer team gets each build: the workflow puts all team members into the internal TestFlight group "Team" (`scripts/testflight-testers.mjs`). For a new person: invite them in App Store Connect › Users and Access (any role); after they accept, `.github/workflows/testflight-testers.yml` adds them within 6 hours (or at once: `gh workflow run testflight-testers.yml`) and TestFlight mails them an invitation. On the iPhone: install the TestFlight app, accept the invitation, install Taskdesk, then pair it (web UI `⇧I`, scan the QR code). TestFlight updates the app in place; its pairing stays. Repo secrets: `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8_B64` (an App Store Connect API key with the Admin role; Xcode signs with it in the cloud). The steps below build on a Mac instead, for trying changes before a merge.
 
@@ -139,9 +139,9 @@ Check: the app shows the same tasks as the desktop app.
 
 ## 6b1. Android app (optional)
 
-`android/` holds the native Android app (Kotlin + Jetpack Compose, Android 9 and newer) with everything the iPhone app has: the task lists, cards, replies, new tasks, to-dos, voice, attachments, Bots, protected connectors and approvals, website logins, SMS codes, and the server browser's live view (a Browser tab, and the card's "Open server browser" button). It talks to the same phone listener (Tailscale only, port 5272, the same token and allowlist) and gets push through Firebase Cloud Messaging.
+`android/` holds the native Android app (Kotlin + Jetpack Compose, Android 9 and newer) with everything the iPhone app has: the task lists, cards, replies, new tasks, to-dos, voice, attachments, Bots, protected connectors and approvals, website logins, SMS codes, and the server browser's live view (a Browser tab, and the card's "Open server browser" button). It talks to the same phone listener (Tailscale only, port 5272, the same token and allowlist) and gets push through Firebase Cloud Messaging. On a server with the Taskdesk network (docs/mesh.md) it needs no Tailscale: pair it with the code of Settings › Taskdesk network › Add a phone.
 
-1. Install it from [Google Play](https://play.google.com/store/apps/details?id=dev.taskdesk.mobile) (`dev.taskdesk.mobile`), or without Play the APK on the [android-preview release](https://github.com/linedesk/taskdesk/releases/tag/android-preview). Tailscale on the phone, same tailnet as the server or Mac.
+1. Install it from [Google Play](https://play.google.com/store/apps/details?id=dev.taskdesk.mobile) (`dev.taskdesk.mobile`), or without Play the APK on the [android-preview release](https://github.com/taskdeskdev/taskdesk/releases/tag/android-preview). Tailscale on the phone, same tailnet as the server or Mac.
 2. Pair: in the web UI `⇧I` (or `⌘K` → "Pair phone") shows your QR code; the app's pairing screen scans it (or paste the pairing link). Settings › Unpair this phone forgets it again.
 3. Push needs the server's `TASKDESK_SECRET_FCM_KEY` (docs/android.md, "Push"); without it the app works and says that notifications are off.
 
@@ -152,21 +152,30 @@ Check: the app shows the same tasks as the desktop app.
 The desktop app also runs on Windows (and Linux, 6b3), as a window on a Taskdesk server: the service itself runs on a
 Mac or a Linux server, not on Windows.
 
-**Install:** download [TaskdeskSetup.exe](https://github.com/linedesk/taskdesk/releases/download/desktop/TaskdeskSetup.exe)
+**Install:** download [TaskdeskSetup.exe](https://github.com/taskdeskdev/taskdesk/releases/download/desktop/TaskdeskSetup.exe)
 and run it. It installs Taskdesk for you alone (no admin) into `%LOCALAPPDATA%\taskdesk`, with a Start menu and a
 desktop shortcut; Apps & features uninstalls it. It is code-signed; while the certificate is still new to
 SmartScreen, it may ask once: More info › Run anyway. The first page asks for your server's address (or start it once with `--server=https://…`; File › Change
 Server… changes it later).
 
-**Updates:** the installed app checks GitHub Releases a minute after it starts and every 5 minutes (like the Windows app), downloads a new
+**Updates:** the installed app checks GitHub Releases a minute after it starts and every 5 minutes (like the Mac's update job), downloads a new
 version in the background and starts it the next time the app starts (it starts at sign-in). File › Update Now (⇧U, or
 ⌘K "Update Taskdesk", Settings › General) gets it at once and restarts into it. A release is made by CI whenever the
 app changes on master (`.github/workflows/desktop-release.yml`, releases `desktop-v<version>`; `electron/updater.cjs`).
 
-The app starts at sign-in, links open in Chrome (else the default browser), Ctrl+Alt+L puts a Chrome window on the right
-half, and the menu keys use Ctrl instead of ⌘. Mac only: private sessions, moving an already open Chrome window, the
+The app starts at sign-in, links open in Chrome (else the default browser), and the menu keys use Ctrl instead of ⌘. Mac only: private sessions, the
 claude.ai sign-in copy for the preview, and fn dictation (Ctrl+Alt+D works; for another app the text is left on the
 clipboard).
+
+**Computer use (Cua Driver):** while the app shows a server, it installs [Cua Driver](https://github.com/trycua/cua)
+for you alone (no admin, no prompt) into `%LOCALAPPDATA%\Taskdesk\cua-driver` and updates it once a day to the
+newest stable release that is out for 3 days (`electron/cuadriver.cjs`: the release's own zip for this PC, checked
+against the release's `SHA256SUMS` and GitHub's digests, used only when every program in it is signed by Cua AI, Inc.;
+no script of trycua runs). A driver you installed with trycua's own installer is used too. When you turn on "Run on my computer without
+asking" (Settings › Your computer), your agents get `cua_pc`: they use the apps on this PC in the background, never your
+mouse, keyboard focus or window order. `TASKDESK_CUA=0` turns it off, `TASKDESK_CUA_UPDATE=0` only the updates. On a
+Linux desktop nothing is installed; a `cua-driver` you installed yourself (on the PATH or in `~/.local/bin`) is offered
+the same way.
 
 **Build it yourself** on a Windows PC with Node 22 and pnpm:
 
@@ -199,8 +208,8 @@ The same desktop app for a Linux desktop (x86_64 and arm64; GNOME, KDE and the o
 server. Three packages, all in every release `desktop-v<version>` and, under fixed names, on the release `desktop`:
 
 - **AppImage** (recommended, updates itself):
-  [Taskdesk-x86_64.AppImage](https://github.com/linedesk/taskdesk/releases/download/desktop/Taskdesk-x86_64.AppImage)
-  or [Taskdesk-aarch64.AppImage](https://github.com/linedesk/taskdesk/releases/download/desktop/Taskdesk-aarch64.AppImage).
+  [Taskdesk-x86_64.AppImage](https://github.com/taskdeskdev/taskdesk/releases/download/desktop/Taskdesk-x86_64.AppImage)
+  or [Taskdesk-aarch64.AppImage](https://github.com/taskdeskdev/taskdesk/releases/download/desktop/Taskdesk-aarch64.AppImage).
   Put it where it stays (for example `~/Applications`), `chmod +x` it and start it. On its first start it adds itself
   to the app menu (`~/.local/share/applications/taskdesk.desktop`, with the icon and the `taskdesk://` handler) and to
   the sign-in start (`~/.config/autostart/taskdesk.desktop`); both follow the file when you move it. It needs FUSE
@@ -209,39 +218,39 @@ server. Three packages, all in every release `desktop-v<version>` and, under fix
 - **apt** (Debian, Ubuntu; amd64 and arm64), from our signed repository:
 
   ```bash
-  sudo curl -fsSLo /usr/share/keyrings/taskdesk-archive-keyring.asc https://linedesk.github.io/taskdesk/linux/taskdesk.asc
-  sudo curl -fsSLo /etc/apt/sources.list.d/taskdesk.sources https://linedesk.github.io/taskdesk/linux/taskdesk.sources
+  sudo curl -fsSLo /usr/share/keyrings/taskdesk-archive-keyring.asc https://taskdesk.dev/linux/taskdesk.asc
+  sudo curl -fsSLo /etc/apt/sources.list.d/taskdesk.sources https://taskdesk.dev/linux/taskdesk.sources
   sudo apt update && sudo apt install taskdesk
   ```
 
-  Or download [taskdesk_amd64.deb](https://github.com/linedesk/taskdesk/releases/download/desktop/taskdesk_amd64.deb)
-  ([arm64](https://github.com/linedesk/taskdesk/releases/download/desktop/taskdesk_arm64.deb)) and
+  Or download [taskdesk_amd64.deb](https://github.com/taskdeskdev/taskdesk/releases/download/desktop/taskdesk_amd64.deb)
+  ([arm64](https://github.com/taskdeskdev/taskdesk/releases/download/desktop/taskdesk_arm64.deb)) and
   `sudo apt install ./taskdesk_amd64.deb`: the package brings the same two files, so the repository is set up either way.
 - **dnf** (Fedora, RHEL and the like; x86_64 and aarch64):
 
   ```bash
-  sudo curl -fsSLo /etc/yum.repos.d/taskdesk.repo https://linedesk.github.io/taskdesk/linux/taskdesk.repo
-  sudo curl -fsSLo /etc/pki/rpm-gpg/RPM-GPG-KEY-taskdesk https://linedesk.github.io/taskdesk/linux/taskdesk.asc
+  sudo curl -fsSLo /etc/yum.repos.d/taskdesk.repo https://taskdesk.dev/linux/taskdesk.repo
+  sudo curl -fsSLo /etc/pki/rpm-gpg/RPM-GPG-KEY-taskdesk https://taskdesk.dev/linux/taskdesk.asc
   sudo dnf install taskdesk
   ```
 
   Or `sudo dnf install ./taskdesk-x86_64.rpm` from
-  [taskdesk-x86_64.rpm](https://github.com/linedesk/taskdesk/releases/download/desktop/taskdesk-x86_64.rpm)
-  ([aarch64](https://github.com/linedesk/taskdesk/releases/download/desktop/taskdesk-aarch64.rpm)), which brings
-  the repository too. openSUSE: `sudo zypper addrepo https://linedesk.github.io/taskdesk/linux/taskdesk.repo`
-  after `sudo rpm --import https://linedesk.github.io/taskdesk/linux/taskdesk.asc`.
+  [taskdesk-x86_64.rpm](https://github.com/taskdeskdev/taskdesk/releases/download/desktop/taskdesk-x86_64.rpm)
+  ([aarch64](https://github.com/taskdeskdev/taskdesk/releases/download/desktop/taskdesk-aarch64.rpm)), which brings
+  the repository too. openSUSE: `sudo zypper addrepo https://taskdesk.dev/linux/taskdesk.repo`
+  after `sudo rpm --import https://taskdesk.dev/linux/taskdesk.asc`.
 
 The packages install to `/opt/Taskdesk` with the menu entry, the icon, the `taskdesk://` handler and the launcher
 `taskdesk-desktop` (not `taskdesk`: that is the command line of section 3). The first page asks for your server's
-address (or `--server=https://…` once; File › Change Server… later).
+address (or `--server=https://…` once; File › Change Server…, Settings › General › Connection or ⌘K later; on every computer, the Mac too).
 
 **The repository and its key.** Everything is signed with one key, `taskdesk.asc`, fingerprint
 `1E1C 0183 C573 A490 D7CF  C87F 2BDB 2D4C B60A 0265` (check it with `gpg --show-keys taskdesk.asc`): apt's index
 (`InRelease`), dnf's `repomd.xml` and every .rpm, and `SHA256SUMS` of each release (`SHA256SUMS.asc`; `gpg --verify
 SHA256SUMS.asc SHA256SUMS` after importing the key). The packages themselves are the files of the GitHub release
 `desktop-v<version>`: apt's index sits on the release `desktop` and points into it (a flat repository,
-`https://github.com/linedesk/taskdesk/releases/download/ desktop/`), dnf's repodata is on GitHub Pages
-(`https://linedesk.github.io/taskdesk/rpm/`) and points there too. The repository file the package installs is yours to
+`https://github.com/taskdeskdev/taskdesk/releases/download/ desktop/`), dnf's repodata is on GitHub Pages
+(`https://taskdesk.dev/rpm/`) and points there too. The repository file the package installs is yours to
 change: an update keeps your version (a conffile, `%config(noreplace)`).
 
 **Updates:** the AppImage checks GitHub Releases a minute after it starts and every 5 minutes, downloads the new
@@ -252,7 +261,7 @@ be writable by you. A .deb or .rpm updates with the system: `sudo apt update && 
 version is out (a notification; File › Download Taskdesk … and ⇧U open the release page).
 
 Everything else is as on Windows (6b2): it starts at sign-in (turn it off in your desktop's startup settings; Taskdesk
-keeps it off), links open in Chrome or Chromium (else the default browser), Ctrl+Alt+L tiles, and "Run on your
+keeps it off), links open in Chrome or Chromium (else the default browser), and "Run on your
 computer" (⇧D on the server) works through the app.
 
 **Build it yourself** on Linux with Node 22, pnpm, `squashfs-tools` and `dpkg-deb` (`rpm` for the .rpm):
@@ -286,7 +295,7 @@ Warning: with the lid closed the Mac keeps running, also in a bag. Turn it off w
 open ~/Applications/Taskdesk.app
 ```
 
-The welcome tour starts on the first open: it asks for the person's name (agents use it), checks this computer and makes them press each main key once. **Person:** go through it (about 3 minutes). Taskdesk sits on the left half of the screen, Chrome on the right.
+The welcome tour starts on the first open: it asks for the person's name (agents use it), checks this computer and makes them press each main key once. **Person:** go through it (about 3 minutes). 
 
 Check: the tour's "Your Mac" screen shows all green. Then start one small task (for example "Tell me which git repos are in ~/Source") and see that it ends with a done card.
 
@@ -301,20 +310,20 @@ Tell the person:
 
 Taskdesk can also run around the clock on an Ubuntu 24.04 server, so tasks go on while your computer is closed. The person reaches the web UI (and the iPhone app) over Tailscale only.
 
-**The short way:** [docs/deploy.md](docs/deploy.md). One command on a fresh server (`curl -fsSL https://linedesk.github.io/taskdesk/install.sh | sudo bash`), or a cloud-init file pasted when you create the machine ([deploy/cloud-init.yaml](deploy/cloud-init.yaml), with a Tailscale auth key): [scripts/bootstrap.sh](scripts/bootstrap.sh) clones to `/opt/taskdesk-deploy`, joins the tailnet, runs `install-server.sh` (several-people mode, hardening) and [scripts/server/tailnet.sh](scripts/server/tailnet.sh) (steps 1, 3 and 4 below, and the signed-in Tailscale user as the first person). Everything below is the same by hand, with every option. Everything server-only sits behind `TASKDESK_MODE=server`; on a Mac nothing changes.
+**The short way:** [docs/deploy.md](docs/deploy.md). One command on a fresh server (`curl -fsSL https://taskdesk.dev/install.sh | sudo bash`), or a cloud-init file pasted when you create the machine ([deploy/cloud-init.yaml](deploy/cloud-init.yaml), with a Tailscale auth key): [scripts/bootstrap.sh](scripts/bootstrap.sh) clones to `/opt/taskdesk-deploy`, joins the tailnet, runs `install-server.sh` (several-people mode, hardening) and [scripts/server/tailnet.sh](scripts/server/tailnet.sh) (steps 1, 3 and 4 below, and the signed-in Tailscale user as the first person). Everything below is the same by hand, with every option. Everything server-only sits behind `TASKDESK_MODE=server`; on a Mac nothing changes.
 
 What is different in server mode:
 - **Claude accounts as tokens.** No Keychain: each Claude account is one long-lived token from `claude setup-token` in `/etc/taskdesk/env` (root only; systemd reads it for the service), as `TASKDESK_ACCOUNT_<LABEL>_TOKEN=` with optional `TASKDESK_ACCOUNT_<LABEL>_EMAIL=` and `_PLAN=` for what `⇧A` shows (`TASKDESK_ACCOUNTS="WORK PERSONAL"` sets the order, commas or spaces, any case; else alphabetical by label). A single `CLAUDE_CODE_OAUTH_TOKEN=` still works as the one account. See "Several Claude accounts" below.
 - **Keys** for providers and Linear go into the same file as `TASKDESK_SECRET_<NAME>=…` (for example `TASKDESK_SECRET_OPENROUTER_API_KEY`). Taskdesk removes them and the Claude token from the environment of sessions and terminals. The agents run as the same Unix user as the service, so this is no hard boundary yet; use a server without production secrets.
 - **No local-computer parts:** no Electron app, no keep awake, no Chrome next to the app and no `--chrome`. Instead the **server browser** (`⇧B`, below): one Chrome on the server with saved sign-ins that agents drive and the person watches and types into from any device. Agents still use headless Chromium (Playwright, the `ui-walkthrough` skill) for screenshots and videos. Dictation for the iPhone app is optional (`WITH_DICTATION=1 sudo ./scripts/install-server.sh`).
-- **Connector sign-ins** (OAuth) without a browser on the server: `⇧M` → "Open Claude Code on this server" → `/mcp` → the connector → Authenticate, open the link on your device, and paste the `localhost` address the browser ends on into `⇧M`. Add connectors with `claude mcp add --scope user …` in a Taskdesk terminal.
+- **Connector sign-ins** (OAuth) without a browser on the server: `⇧M` → "Open Claude Code on this server" → `/mcp` → the connector → Authenticate, open the link on your device, and paste the `localhost` address the browser ends on into `⇧M`. Add connectors with `taskdesk add <name>` in a Taskdesk terminal.
 - **Phone app (iPhone and Android):** in the web UI, `⇧I` (or `⌘K` → "Pair phone", Settings › Phone app) shows your own pairing QR code: scan it on the app's pairing screen (iPhone: the Camera app works too; Android: scan it in the app, not with the camera app), or tap "Open in the app" in the phone's browser. No computer or SSH needed; keep the code private. Alternative on the server: `sudo -u taskdesk -H /srv/taskdesk/app/scripts/mobile-pair.sh` shows the pairing QR code in the terminal. On a shared server (people.json) each person has their own token in `/srv/taskdesk/data/mobile-tokens/<person>`, made when the service starts; name the person: `… mobile-pair.sh <person>`. **Notifications** in the browser: `⌘K` → "Notifications in this browser".
-- **Updates by themselves:** `install-server.sh` sets up a timer (`taskdesk-update.timer`, every 5 minutes) that runs `scripts/update-server.sh --auto` as root in the deploy checkout and follows the update channel; a new version that restarts the service waits up to 10 minutes for a moment without a working task. Admins change it in the app without a root shell: Settings › General › Server updates (Update now ⇧U, channel stable/trunk, pause), also an agent through `POST /api/server-update`. The service never gets root: it only leaves a request in `/srv/taskdesk/data/update/`, a path unit starts the update, and the result shows from `/var/lib/taskdesk-update/status.json` (output of the last run: `last.log` there). A server from before this: run `sudo ./scripts/update-server.sh` once, it sets the timer up. `TASKDESK_AUTO_UPDATE=0` keeps it off. Details: [docs/deploy.md](docs/deploy.md), "Updates: how it fits together".
+- **Updates by themselves:** `install-server.sh` sets up a timer (`taskdesk-update.timer`, every 5 minutes) that runs `scripts/update-server.sh --auto` as root in the deploy checkout and follows the update channel; a new version that restarts the service is bundled: while tasks work, at most one restart every 45 minutes (`TASKDESK_UPDATE_GAP` seconds), also when someone runs `update-server.sh` by hand; without a working task, and with Update now or `RESTART_NOW=1`, it goes at once. Admins change it in the app without a root shell: Settings › General › Server updates (Update now ⇧U, channel stable/trunk, pause), also an agent through `POST /api/server-update`. The service never gets root: it only leaves a request in `/srv/taskdesk/data/update/`, a path unit starts the update, and the result shows from `/var/lib/taskdesk-update/status.json` (output of the last run: `last.log` there). A server from before this: run `sudo ./scripts/update-server.sh` once, it sets the timer up. `TASKDESK_AUTO_UPDATE=0` keeps it off. Details: [docs/deploy.md](docs/deploy.md), "Updates: how it fits together".
 - **Update by hand:** `sudo ./scripts/update-server.sh` in the checkout (fetch the trunk, install; it restarts the service only when `server/`, `native/`, the packages or the unit changed, so a web-only change keeps every task running; `RESTART=1` forces a restart, `RESTART=0` skips it). Only merged code goes live: both scripts refuse a checkout that is not on the trunk, has uncommitted changes or is older than the live commit (`/etc/taskdesk/deployed-commit`); `DEPLOY_BRANCH=1` deploys anyway. Test a branch on a second instance (`env -u TASKDESK_SOCKET -u TASKDESK_ADMIN_SOCKET TASKDESK_DATA=/tmp/td-test TASKDESK_PORT=5271 node server/index.ts`). It works for a root-owned detached deploy copy too: run with sudo from a user with `gh auth login`, and the fetch uses that login for this one command (nothing stored for root). Or fetch from a local clone: `sudo UPDATE_FROM=~/Source/taskdesk ./scripts/update-server.sh` (its `origin/master`); `UPDATE_REF=<branch|tag|sha>` picks another commit. apt waits for a held lock (unattended-upgrades) up to `APT_LOCK_WAIT` seconds (900). Two installs never run at once (the second waits), and Ubuntu's needrestart never restarts Taskdesk or its agents after a library update (`/etc/needrestart/conf.d/50-taskdesk.conf`). Logs: `journalctl -u taskdesk -f`.
-- **Restart without lost work:** a stop or restart of `taskdesk.service` lets each working agent finish its current tool call first (a build or a test it started ends and its result is saved in the session), then ends the session; after the start the task goes on by itself. The wait is at most `TASKDESK_DRAIN_SECONDS` (120, in `/etc/taskdesk/env`); a tool call still running then is cut off as before. The web UI keeps answering meanwhile; messages sent then wait for the start. Multiplayer task units are not bound to the service (`taskdesk-as` starts them without `BindsTo=`): the service ends them itself, and one left from a crash on its next start.
+- **Restart without lost work:** a stop or restart of `taskdesk.service` lets each working agent finish its current tool call first (a build or a test it started ends and its result is saved in the session), then ends the session; after the start the task goes on by itself. The wait is at most `TASKDESK_DRAIN_SECONDS` (30, in `/etc/taskdesk/env`); a tool call still running then is cut off as before. The web UI keeps answering meanwhile; messages sent then wait for the start. Multiplayer task units are not bound to the service (`taskdesk-as` starts them without `BindsTo=`): the service ends them itself, and one left from a crash on its next start.
 - What works where, feature by feature: [docs/server-parity.md](docs/server-parity.md).
 - **Network:** the service listens on `127.0.0.1:5270` and on the unix sockets `/run/taskdesk/http.sock` (for `tailscale serve`) and `/run/taskdesk/admin.sock` (for scripts on the server), both 0600 and owned by `taskdesk`. `tailscale serve` puts the first one on the tailnet over HTTPS; its name goes into `TASKDESK_PUBLIC_HOSTS` (comma list) so the Host, media and WebSocket checks accept it. Any other Host gets 403.
-- **Mac app on the server:** run `TASKDESK_URL=https://<machine>.<tailnet>.ts.net ./scripts/install.sh` on the Mac. The app then opens that server instead of the local service and remembers the address in `~/Library/Application Support/Taskdesk/server.json` across updates. Use `TASKDESK_URL=http://127.0.0.1:5270 ./scripts/install.sh` to switch back. `TASKDESK_URL=… pnpm app` overrides the saved address for one development run.
+- **Desktop app on the server:** run `TASKDESK_URL=https://<machine>.<tailnet>.ts.net ./scripts/install.sh` on the Mac. The app then opens that server instead of the local service and remembers the address in `~/Library/Application Support/Taskdesk/server.json` across updates. Use `TASKDESK_URL=http://127.0.0.1:5270 ./scripts/install.sh` to switch back. `TASKDESK_URL=… pnpm app` overrides the saved address for one development run.
 
 ### What the server needs
 
@@ -326,7 +335,7 @@ What is different in server mode:
 Install by hand (**Person:** has root on the server; the agent may run the steps over SSH when the person allows it):
 
 ```bash
-git clone https://github.com/linedesk/taskdesk.git taskdesk && cd taskdesk
+git clone https://github.com/taskdeskdev/taskdesk.git taskdesk && cd taskdesk
 sudo ./scripts/install-server.sh
 ```
 
@@ -368,7 +377,7 @@ One Chrome per profile runs on the server as part of the service (restarted when
 - **Real clicks:** with a real window (Xvfb, `xdisplay.ts`) and `xdotool` installed, a click of an agent or of the live view on a tab is a real X11 click, not a DevTools one (`server/realinput.ts`; bot checks such as Cloudflare's reject DevTools clicks). The tab comes to the front of its window, the pointer moves there and presses; hover, wheel, touch and keys stay on DevTools. One pointer per screen: presses of parallel agents run one after another (about 0.2 s each), everything else stays parallel. A tab sized for a phone (Fit) or zoomed falls back to DevTools. `TASKDESK_BROWSER_REALINPUT=0` turns it off.
 - **Cloudflare checks** ("Just a moment...", claude.ai and other sites): Cloudflare rejects a "Verify you are human" click sent over DevTools, so in the headless server browser the check looped forever. Webdriver off, a headed Chrome on Xvfb and a home IP each did not fix it (tested 2026-11-20); a real X11 click did. So `server/cfsolve.ts` watches every tab: on the check page it opens a short-lived headed Chrome on its own Xvfb display (empty profile, same user agent and IP), clicks the checkbox with `xdotool` when one shows, copies only the Cloudflare cookies (`cf_clearance`, `__cf_bm`, ...) back and reloads the tab. At most 3 tries per site in 10 minutes. Needs `xvfb` and `xdotool` (`install-server.sh` installs them). "Send login to server" no longer brings Cloudflare cookies along: they are bound to the Mac's browser and IP.
 - **Profiles:** `TASKDESK_BROWSER_PROFILES=default,client` in `/etc/taskdesk/env` (agents get `browser` for the first, `browser_<name>` for the others). `TASKDESK_BROWSER=off` turns the server browser off. The sandbox stays on (`TASKDESK_BROWSER_SANDBOX=0` only if a host cannot give Chrome user namespaces).
-- **Send login to server** (Mac app, `⇧B` on the Mac): for sites the server cannot sign in to (passkeys, Touch ID, a device check). It opens a separate **Taskdesk Chrome** profile (`~/Library/Application Support/Taskdesk/chrome-profile`, never the person's own Chrome profiles). **Person:** sign in there, pick that one site and press "Send login to server": only that site's cookies (and its https local storage) go to the server over Tailscale HTTPS; Google, Apple, Microsoft and mail logins are refused. Set the server address (`https://<machine>.<tailnet>.ts.net`) in the same dialog once.
+- **Send login to server** (desktop app, `⇧B` on the Mac): for sites the server cannot sign in to (passkeys, Touch ID, a device check). It opens a separate **Taskdesk Chrome** profile (`~/Library/Application Support/Taskdesk/chrome-profile`, never the person's own Chrome profiles). **Person:** sign in there, pick that one site and press "Send login to server": only that site's cookies (and its https local storage) go to the server over Tailscale HTTPS; Google, Apple, Microsoft and mail logins are refused. Set the server address (`https://<machine>.<tailnet>.ts.net`) in the same dialog once.
 - **Share the Mac's Taskdesk Chrome** (optional, off by default): "Share with the server" opens `ssh -N -R /srv/taskdesk/run/mac-chrome.sock:127.0.0.1:<port> <ssh target>` from the Mac; while it runs, new agent turns on the server get `browser_mac`. It ends after 2 hours or with "Stop sharing", and only the Taskdesk Chrome is reachable (its debugging port listens on the Mac's 127.0.0.1 only). The SSH login must be the server user `taskdesk`:
   - with Tailscale SSH (Tailscale 1.104.4 or newer on both ends): the tailnet's SSH rule must allow the person's devices to log in as `taskdesk`; target `taskdesk@<machine>`.
   - with OpenSSH instead: a key only for this, in `/home/taskdesk/.ssh/authorized_keys` as `restrict,port-forwarding,permitopen="127.0.0.1:9",command="/bin/false" ssh-ed25519 …` (no shell; `permitopen` points local forwards at a closed port, so the key can only offer the reverse tunnel).
@@ -426,6 +435,7 @@ All of them are optional, safe to run again, take `--dry-run` (shows every file 
 | --- | --- | --- |
 | `WITH_HARDEN=1` | `scripts/server/harden.sh` | Automatic security updates (never an automatic reboot), journald cap, sysctl and file limits, a swapfile, SSH with keys only and no root login (refuses when that would lock you out), ufw (inbound only over Tailscale, public SSH open with fail2ban until `--lockdown`). `--lockdown` closes public SSH once SSH over Tailscale works; `--undo-lockdown` opens it again. |
 | `WITH_LIMITS=1` | `scripts/server/limits.sh` | Memory ceilings so that one runaway agent cannot take the machine down: the service, all agents of several people (`taskdesk-agents.slice`), system Docker (`taskdesk-docker.slice`, plus safe `daemon.json` defaults: ports on 127.0.0.1, rotated logs) and each person's user slice. Values as sizes or shares of the RAM. |
+| on by default (`CPU_PRIORITY=0` skips it) | `scripts/server/cpu.sh` | CPU and disk weights (not limits; they only count while the machine is busy): the service 1000, the server browser 500, every agent unit (`td-*`) 50 (systemd's default is 100). Without them 30 busy agents leave the app a few percent of the CPU and it feels slow. Applies to running units at once. |
 | `WITH_AUTO_REBOOT=1` | `scripts/server/auto-reboot.sh` | Reboots for updates only inside a window (`REBOOT_WINDOW`, 04:00–06:00), only when no task works and nobody is logged in. Settings `/etc/taskdesk/reboot.env`; `sudo taskdesk-reboot-if-needed --status`. |
 | `WITH_BACKUP=1` | `scripts/server/backup.sh` | Daily encrypted restic backup to any restic repository (below). |
 | `TASKDESK_MULTIPLAYER=1` | wrapper, sudoers, lists | Several people (above); `scripts/add-person.sh` per person. |

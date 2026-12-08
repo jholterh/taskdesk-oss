@@ -14,6 +14,7 @@ import { DATA_DIR } from './store.ts';
 import { getPerson, isMultiplayer } from './people.ts';
 import { routeModeOf, type RouteMode } from './modelroute.ts';
 import { botsOn } from './bots.ts';
+import { careReportsOf, type CareReports } from './care.ts';
 
 /** A folder (and everything below it) and the connectors (MCP servers) its sessions get. */
 export type McpRule = { folder: string; servers: string[] };
@@ -21,7 +22,9 @@ export type McpRule = { folder: string; servers: string[] };
 export type McpSettings = { rules: McpRule[]; default: string[] | null };
 
 /** use: the provider and model new tasks start on (null = Claude, the model the person picks). */
-/** keepAwake: the Mac does not sleep (lid closed too) while a task is in Working (server/awake.ts). */
+/** keepAwake: the Mac does not sleep (lid closed too) while a task is in Working (server/awake.ts). Below it, on by default:
+ *  awakeServer: also while the server runs sessions or commands on this Mac; awakeComputerUse: also while an agent uses
+ *  this Mac's tools (Cua Driver, its Chrome), a lease that ends a minute after the last call (awakelease.ts). */
 /** place: where new tasks run (places.ts); null = this Mac. */
 /** onlyMine (multiplayer): the person sees only their own tasks; no Mine / Everyone switch. Each person's own. */
 /** macAuto (server mode): their agents' Mac commands (file writes and shell syntax too) and moves to their Mac run
@@ -39,13 +42,25 @@ export type McpSettings = { rules: McpRule[]; default: string[] | null };
  *  Off for a person who dictates with another tool (Wispr Flow, macOS dictation). Each person's own, on by default. */
 /** bugOffers: Taskdesk offers to send a bug report to the Taskdesk team when it hits an error (bugreport.ts). Each person's
  *  own, on by default; the card's "Never ask" and ⌘K turn it off. Manual reports always work. */
+/** careRepair: the first failure of a scheduled job starts a repair turn in its task at once (care.ts). Each person's
+ *  own, on by default. careReports: failures whose cause is in Taskdesk go upstream as a GitHub issue (`issue`,
+ *  default), also with a fix PR (`issue+pr`), or not (`off`) (care.ts, docs/care.md). Each person's own. */
 export type GithubStar = 'dismissed' | 'starred' | null;
 /** useMac (server mode, placement.ts): when new turns go to the person's paired computer: never, when the server is
  *  busy, or whenever it has room. */
 export type UseMac = 'off' | 'busy' | 'prefer';
 export const useMacOf = (v: unknown): UseMac => (v === 'busy' || v === 'prefer' ? v : 'off');
 
-export type Settings = { name: string; onboardedAt: number | null; use: { provider: string; model: string } | null; mcp: McpSettings; keepAwake: boolean; place: string | null; onlyMine: boolean; macAuto: boolean; sameTask: boolean; workingChip: boolean; bringToFront: boolean; routeMode: RouteMode; bots: boolean; githubStar: GithubStar; appsBoxClosed: boolean; voice: boolean; bugOffers: boolean; useMac: UseMac };
+/** memory: whose memory the agents use (memory.ts, docs/memory.md): Taskdesk's one store for every engine (default),
+ *  each engine its own (native), or none (off). Each person's own. */
+export type MemoryMode = 'taskdesk' | 'native' | 'off';
+export const memoryModeOf = (v: unknown): MemoryMode => (v === 'native' || v === 'off' ? v : 'taskdesk');
+
+/** language: the web and desktop UI language (web/i18n.ts). Each person's own; default English. */
+export type Language = 'en' | 'de';
+export const languageOf = (v: unknown): Language => (v === 'de' ? 'de' : 'en');
+
+export type Settings = { name: string; onboardedAt: number | null; use: { provider: string; model: string } | null; mcp: McpSettings; keepAwake: boolean; awakeServer: boolean; awakeComputerUse: boolean; place: string | null; onlyMine: boolean; macAuto: boolean; sameTask: boolean; workingChip: boolean; bringToFront: boolean; routeMode: RouteMode; bots: boolean; githubStar: GithubStar; appsBoxClosed: boolean; voice: boolean; bugOffers: boolean; useMac: UseMac; memory: MemoryMode; careRepair: boolean; careReports: CareReports; language: Language };
 
 const FILE = path.join(DATA_DIR, 'settings.json');
 
@@ -111,7 +126,7 @@ export function getSettings(person: string | null = currentPerson()): Settings {
     // first start
   }
   const name = (person && getPerson(person)?.name) || saved.name?.trim() || guessName();
-  const s: Settings = { name, onboardedAt: saved.onboardedAt ?? null, use: saved.use ?? null, mcp: cleanMcp(saved.mcp), keepAwake: saved.keepAwake !== false, place: typeof saved.place === 'string' && saved.place !== 'mac' ? saved.place : null, onlyMine: saved.onlyMine === true, macAuto: saved.macAuto === true, sameTask: saved.sameTask === true, workingChip: saved.workingChip === true, bringToFront: saved.bringToFront !== false, routeMode: routeModeOf(saved.routeMode), bots: saved.bots !== false, githubStar: saved.githubStar === 'dismissed' || saved.githubStar === 'starred' ? saved.githubStar : null, appsBoxClosed: saved.appsBoxClosed === true, voice: saved.voice !== false, bugOffers: saved.bugOffers !== false, useMac: useMacOf(saved.useMac) };
+  const s: Settings = { name, onboardedAt: saved.onboardedAt ?? null, use: saved.use ?? null, mcp: cleanMcp(saved.mcp), keepAwake: saved.keepAwake !== false, awakeServer: saved.awakeServer !== false, awakeComputerUse: saved.awakeComputerUse !== false, place: typeof saved.place === 'string' && saved.place !== 'mac' ? saved.place : null, onlyMine: saved.onlyMine === true, macAuto: saved.macAuto === true, sameTask: saved.sameTask === true, workingChip: saved.workingChip === true, bringToFront: saved.bringToFront !== false, routeMode: routeModeOf(saved.routeMode), bots: saved.bots !== false, githubStar: saved.githubStar === 'dismissed' || saved.githubStar === 'starred' ? saved.githubStar : null, appsBoxClosed: saved.appsBoxClosed === true, voice: saved.voice !== false, bugOffers: saved.bugOffers !== false, useMac: useMacOf(saved.useMac), memory: memoryModeOf(saved.memory), careRepair: saved.careRepair !== false, careReports: careReportsOf(saved.careReports), language: languageOf(saved.language) };
   cache.set(key, s);
   return s;
 }

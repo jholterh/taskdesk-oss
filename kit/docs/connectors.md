@@ -72,6 +72,7 @@ After setting a key, `apply` connects everything that was waiting for it. Your c
 
 - HTTP servers get them through Claude Code's `headersHelper` (`taskdesk headers <name>`) each time they connect.
 - Local servers are started by `taskdesk run <name>` with the keys in their environment.
+- On a Taskdesk server, `taskdesk headers <name> --gateway` prints the person's gateway key instead, for any kind of connector: the server uses it when it points a session at the gateway itself (a folder limit, a fresh scheduled run).
 
 ## Recipes
 
@@ -160,11 +161,14 @@ Because the app is not verified by Google, the login shows a warning once: click
 
 ### Own OAuth app
 
-Some vendors (DocuSign, Zoom, Slack's and HubSpot's official servers) only accept OAuth apps registered with them. Create an app in their developer console with the redirect URL `http://localhost:8765/callback`, then add it with Claude Code directly. Example for Zoom:
+Some vendors (Asana, Box, Zoom, MongoDB, PagerDuty, ElevenLabs, DocuSign) only accept OAuth apps registered with them. Create an app in their developer console with the redirect URL of your sign-in (on a Taskdesk server: `https://<server>/oauth/cb/<your person id>/<connector name>`; on your own computer: `http://localhost:8765/callback`), keep its client secret in the key store, then add the connector with the app's id:
 
 ```bash
-claude mcp add --transport http zoom https://mcp.zoom.us/mcp/zoom/streamable --client-id YOUR_ID --client-secret --callback-port 8765 -s user
+taskdesk secret set ZOOM_OAUTH_CLIENT_SECRET
+taskdesk add https://mcp.zoom.us/mcp/meeting/streamable --name zoom --client-id YOUR_ID --client-secret-key ZOOM_OAUTH_CLIENT_SECRET
 ```
+
+The gateway then signs in with that app instead of registering one. In Taskdesk, Connect on such a service starts a task that does all of this for you.
 
 ## Plugins that bring their own connector
 

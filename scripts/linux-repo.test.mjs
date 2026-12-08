@@ -20,12 +20,12 @@ test('the repository files point at the key and the places the release publishes
   const sources = deploy('taskdesk.sources');
   const debKey = REPO_FILES.deb.find((f) => f.from === 'taskdesk.asc').to;
   assert.match(sources, new RegExp(`^Signed-By: ${debKey}$`, 'm'));
-  assert.match(sources, /^URIs: https:\/\/github\.com\/linedesk\/taskdesk\/releases\/download\/$/m);
+  assert.match(sources, /^URIs: https:\/\/github\.com\/taskdeskdev\/taskdesk\/releases\/download\/$/m);
   assert.match(sources, /^Suites: desktop\/$/m);
   const repo = deploy('taskdesk.repo');
   const rpmKey = REPO_FILES.rpm.find((f) => f.from === 'taskdesk.asc').to;
   assert.match(repo, new RegExp(`^gpgkey=file://${rpmKey}$`, 'm'));
-  assert.match(repo, /^baseurl=https:\/\/linedesk\.github\.io\/taskdesk\/rpm\/$/m);
+  assert.match(repo, /^baseurl=https:\/\/taskdesk\.dev\/rpm\/$/m);
   assert.match(repo, /^gpgcheck=1$/m);
   assert.match(repo, /^repo_gpgcheck=1$/m);
   // Only the repository's own file is the person's to change, never the key.

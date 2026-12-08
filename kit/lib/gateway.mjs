@@ -22,6 +22,7 @@ import { GATEWAY_TOKEN, secretsOf } from './connectors.mjs'
 import { BIN, CONFIG_DIR, NODE, fill, readJson, writeJson } from './util.mjs'
 import { dropGrantFiles, grantDir, grantEnv, grantOf, readCache, readOnlyTool, writeCache } from './protected.mjs'
 import { signinState } from './signin.mjs'
+import { getSecret } from './secrets.mjs'
 
 export const DEFAULT_PORT = 7391
 export const TOKEN_NAME = GATEWAY_TOKEN
@@ -93,6 +94,11 @@ export function tailnetAddresses(ifaces = os.networkInterfaces()) {
 }
 
 const isOAuth = c => (c.type === 'http' || c.type === 'sse') && !secretsOf(c).length
+/**
+ * An open server (it answered without a sign-in when it was added: Context7, Exa) goes without one, unless the person
+ * signed in anyway, or the server has since asked for a sign-in (`needsLogin`, set by passThrough on a 401).
+ */
+export const isOpen = (c, l) => c.login === 'open' && !l?.accessToken && !l?.needsLogin
 const send = (res, status, body, headers = {}) => {
   res.writeHead(status, { 'content-type': 'application/json', ...headers })
   res.end(typeof body === 'string' ? body : JSON.stringify(body))
@@ -246,6 +252,14 @@ export async function startLogin(name, { redirect = LOCAL_REDIRECT, f = fetch, n
   const m = await authServer(c.url, f)
   const have = loadLogins()[name]
   let { clientId, clientSecret } = have?.redirectUri === redirect ? have : {}
+  // An OAuth app of the person's own (`taskdesk add … --client-id`), for services that do not let apps register
+  // themselves: its id is in the connector, its secret (when it has one) in the key store under the name given.
+  // Read every time, so a secret rotated in the key store counts at the next sign-in.
+  if (c.oauthClient?.id) {
+    clientId = c.oauthClient.id
+    clientSecret = c.oauthClient.secret ? fill(c.oauthClient.secret, n => getSecret(n) ?? '') || undefined : undefined
+    if (c.oauthClient.secret && !clientSecret) throw new Error(`${name}: the OAuth app's secret is not stored: taskdesk secret set ${c.oauthClient.secret.replace(/^\$\{|\}$/g, '')}`)
+  }
   if (!clientId) {
     if (!m.registration_endpoint) throw new Error(`${name}: the service does not let apps register; no login possible this way`)
     const r = await f(m.registration_endpoint, {
@@ -335,7 +349,8 @@ async function passThrough(store, name, c, req, res, body, f = fetch) {
   const headers = {}
   for (const h of PASS_REQ) if (req.headers[h]) headers[h] = req.headers[h]
   for (const [k, v] of Object.entries(c.headers ?? {})) headers[k] = fill(v, n => store.secret(n) ?? '')
-  const oauth = isOAuth(c)
+  const open = isOAuth(c) && isOpen(c, store.logins()[name])
+  const oauth = isOAuth(c) && !open
   const go = async force => {
     if (oauth) headers.authorization = `Bearer ${await accessToken(store, name, c, { force, f })}`
     return f(c.url, { method: req.method, headers, body: ['GET', 'HEAD', 'DELETE'].includes(req.method) ? undefined : body, signal: AbortSignal.timeout(CALL_MS) })
@@ -353,6 +368,12 @@ async function passThrough(store, name, c, req, res, body, f = fetch) {
   // Never hand a 401 to the client: Claude Code would start an OAuth login against the gateway.
   if (r.status === 401) {
     if (oauth) noteError(store, name, "the service refused the server's login (401)")
+    // An open server that now wants a sign-in: from here on it is a login connector that is not signed in, so
+    // Connectors shows it under Needs you with Sign in (and the next call does not go out without one).
+    if (open) {
+      store.saveLogin(name, { ...store.logins()[name], needsLogin: true, error: 'the server now asks for a sign-in', errorAt: Date.now() })
+      return send(res, 502, rpcError(idOf(body), `${name}: the server now asks for a sign-in: Taskdesk › Connectors › Sign in`))
+    }
     return send(res, 502, rpcError(idOf(body), `${name}: the service refused the server's login: taskdesk gateway login ${name} --person ${store.name}`))
   }
   if (oauth && r.ok && store.logins()[name]?.error) {

@@ -1,0 +1,989 @@
+// The Inbox page (docs/inbox.md), like Superhuman: one list of every conversation from every channel (#/inbox, G I);
+// a row opens the whole thread in the middle, with its draft under it, next to that conversation's own session (App.tsx
+// puts its chat on the right). Taskdesk reads the channels itself (server/inboxsync.ts), no agent fills the list. Keys: J/K move, ↵ opens, E done, H snooze, Esc back; in a thread ↵ sends the draft,
+// R edits it, A asks the agent about the thread, J/K the next and previous thread. The rules are in inbox-rules.ts.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, type InboxAuto, type ProviderStatus } from "./api.ts";
+import { I } from "./icons.tsx";
+import { Select } from "./ui.tsx";
+import { ago, Md } from "./md.tsx";
+import {
+  avatarHue,
+  channelBadge,
+  channelLogo,
+  channelName,
+  initials,
+  GROUPS,
+  lastAt,
+  neighbour,
+  snoozeChoices,
+  sourceName,
+  STYLE_SECTIONS,
+  threadOrder,
+  viewThreads,
+  type InboxData,
+  type InboxSource,
+  type InboxThread,
+  type InboxView,
+} from "./inbox-rules.ts";
+
+
+/** "sonnet" → "Sonnet"; full model ids stay as they are. */
+const niceModel = (m: string) => (/^[a-z]+$/.test(m) ? m[0].toUpperCase() + m.slice(1) : m);
+
+export type InboxState = { sources: InboxSource[]; threads: (InboxThread & { count?: number })[]; auto?: InboxAuto };
+
+const LEVELS = ["Read only", "Drafts", "Sends routine replies", "Sends replies"];
+const ADD_CHANNELS = ["email", "slack", "telegram", "whatsapp", "linkedin", "discord", "teams", "sms"];
+
+/** A channel's logo on a small white tile (the brand's own mark), or its letter when the brand is not known. */
+export function Badge({ channel, connector, account, small }: { channel: string; connector?: string; account?: string; small?: boolean }) {
+  const logo = channelLogo(channel, connector, account);
+  if (logo)
+    return (
+      <span className={`ib-ch logo${small ? " small" : ""}`} title={channelName(channel)} aria-hidden>
+        <img src={`/channels/${logo}.svg`} alt="" draggable={false} />
+      </span>
+    );
+  const b = channelBadge(channel);
+  return (
+    <span className={`ib-ch ib-ch-${b.key}${small ? " small" : ""}`} title={channelName(channel)} aria-hidden>
+      {b.letter}
+    </span>
+  );
+}
+const SrcBadge = ({ s, small }: { s?: InboxSource; small?: boolean }) => <Badge channel={s?.channel ?? "other"} connector={s?.connector} account={s?.account} small={small} />;
+
+/** A person's round avatar with their initials; the channel's logo sits on its corner. */
+function Avatar({ name, me, s }: { name: string; me?: boolean; s?: InboxSource }) {
+  const hue = avatarHue(name);
+  return (
+    <span className={`ib-av${me ? " me" : ""}`} style={me ? undefined : { background: `hsl(${hue} 42% 46%)` }} aria-hidden>
+      {me ? "You" : initials(name)}
+      {s && <SrcBadge s={s} small />}
+    </span>
+  );
+}
+
+const time = (ts: number, now: number) => {
+  const d = new Date(ts);
+  const n = new Date(now);
+  if (d.toDateString() === n.toDateString()) return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (now - ts < 6 * 86400e3) return d.toLocaleDateString([], { weekday: "short" });
+  return d.toLocaleDateString([], { day: "numeric", month: "short" });
+};
+
+const STATE_TAG: Record<string, { cls: string; label: string }> = {
+  needs: { cls: "need", label: "Needs you" },
+  draft: { cls: "draft", label: "Draft" },
+  handled: { cls: "auto", label: "Handled" },
+  fyi: { cls: "fyi", label: "FYI" },
+  done: { cls: "fyi", label: "Done" },
+};
+
+const typing = () => {
+  const a = document.activeElement as HTMLElement | null;
+  return !!a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.tagName === "SELECT" || a.isContentEditable);
+};
+
+/** Puts text into the agent's reply box (Chat.tsx listens) and focuses it. */
+export function askAgent(agent: string, text: string) {
+  window.dispatchEvent(new CustomEvent("taskdesk:draft", { detail: { taskId: agent, text } }));
+}
+
+export const who = (t: Pick<InboxThread, "people" | "messages">) => t.people.join(", ") || t.messages.at(-1)?.from || "Unknown";
+
+/** The thread's own session: the one it has, else a new one (made by the service). */
+async function sessionOf(t: Pick<InboxThread, "id" | "task">): Promise<string> {
+  return t.task ?? (await api.inboxSession(t.id)).task;
+}
+
+export const threadRef = (t: Pick<InboxThread, "id" | "subject" | "people">) => `[Inbox thread ${t.id}: ${t.subject || t.people.join(", ") || "conversation"}] `;
+
+// ---------------- The list ----------------
+
+export function InboxList(props: {
+  data: InboxState | null;
+  now: number;
+  onOpen: (id: string) => void;
+  flash: (m: string) => void;
+}) {
+  const { data, now, flash } = props;
+  const [view, setView] = useState<InboxView | "channels">("inbox");
+  const [source, setSource] = useState<string | null>(null);
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [snoozing, setSnoozing] = useState<string | null>(null);
+  const threads = data?.threads ?? [];
+  const list = useMemo(() => (view === "channels" ? [] : viewThreads(threads, view, now, source)), [threads, view, now, source]);
+  const sources = data?.sources ?? [];
+  const byId = useMemo(() => new Map(sources.map((s) => [s.id, s])), [sources]);
+  const cur = list.find((t) => t.id === cursor) ?? list[0];
+
+  const done = useCallback(
+    (t: InboxThread) => {
+      setCursor(neighbour(list, t.id));
+      api.inboxEditThread(t.id, { state: t.state === "done" ? "needs" : "done", unread: false }).then(
+        () => flash(t.state === "done" ? "Back in the Inbox" : "Done"),
+        (e: Error) => flash(e.message),
+      );
+    },
+    [list, flash],
+  );
+  const snooze = useCallback(
+    (t: InboxThread, until: number, label: string) => {
+      setSnoozing(null);
+      setCursor(neighbour(list, t.id));
+      api.inboxEditThread(t.id, { snoozeUntil: until }).then(() => flash(`Snoozed: ${label.toLowerCase()}`), (e: Error) => flash(e.message));
+    },
+    [list, flash],
+  );
+
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (typing() || e.metaKey || e.ctrlKey || e.altKey || document.querySelector(".scrim")) return;
+      const take = () => {
+        e.preventDefault();
+        e.stopPropagation();
+      };
+      const k = e.key;
+      if (snoozing) {
+        const t = list.find((x) => x.id === snoozing);
+        const n = Number(k);
+        const c = snoozeChoices(Date.now());
+        if (t && n >= 1 && n <= c.length) return take(), snooze(t, c[n - 1].until, c[n - 1].label);
+        if (k === "Escape") return take(), setSnoozing(null);
+        return;
+      }
+      if (k === "Escape" && view !== "inbox") return take(), setView("inbox");
+      if (view === "channels") return;
+      const i = cur ? list.indexOf(cur) : -1;
+      if (k === "j" || k === "ArrowDown") return take(), setCursor(list[Math.min(list.length - 1, i + 1)]?.id ?? null);
+      if (k === "k" || k === "ArrowUp") return take(), setCursor(list[Math.max(0, i - 1)]?.id ?? null);
+      if (!cur) return;
+      if (k === "Enter" || k === "o") return take(), props.onOpen(cur.id);
+      if (k === "e") return take(), done(cur);
+      if (k === "h") return take(), setSnoozing(cur.id);
+    };
+    window.addEventListener("keydown", on, true);
+    return () => window.removeEventListener("keydown", on, true);
+  }, [list, cur, view, snoozing, done, snooze, props]);
+
+  const counts = useMemo(() => {
+    const c = new Map<string, number>();
+    for (const t of viewThreads(threads, "inbox", now)) c.set(t.source, (c.get(t.source) ?? 0) + (t.state === "needs" || t.state === "draft" ? 1 : 0));
+    return c;
+  }, [threads, now]);
+
+  let lastGroup = "";
+  return (
+    <div className="ib-page">
+      <header className="ib-head">
+        <h1>Inbox</h1>
+        <nav className="ib-views" role="tablist">
+          {(["inbox", "done", "snoozed"] as const).map((v) => (
+            <button key={v} type="button" role="tab" aria-selected={view === v} className={view === v ? "on" : ""} onClick={() => setView(v)}>
+              {v === "inbox" ? "Inbox" : v === "done" ? "Done" : "Snoozed"}
+            </button>
+          ))}
+        </nav>
+        <span className="ib-sp" />
+        <button type="button" className={`btn sm ${view === "channels" ? "on" : ""}`} onClick={() => setView(view === "channels" ? "inbox" : "channels")}>
+          <I.gear /> Channels and style
+        </button>
+      </header>
+      {view !== "channels" && sources.length > 1 && (
+        <div className="ib-filter">
+          <button type="button" className={`ib-chip ${!source ? "on" : ""}`} onClick={() => setSource(null)}>
+            All
+          </button>
+          {sources.map((s) => (
+            <button key={s.id} type="button" className={`ib-chip ${source === s.id ? "on" : ""}`} onClick={() => setSource(source === s.id ? null : s.id)}>
+              <SrcBadge s={s} small /> {s.label || s.account}
+              {!!counts.get(s.id) && <span className="ib-n">{counts.get(s.id)}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+      {!data ? (
+        <div className="ib-empty muted">Loading…</div>
+      ) : !sources.length ? (
+        <SetupCard flash={flash} />
+      ) : view === "channels" ? (
+        <Channels sources={sources} auto={data.auto} flash={flash} />
+      ) : !list.length ? (
+        <div className="ib-empty">
+          <div className="ib-empty-ico">{view === "inbox" && sources.length ? <I.check /> : view === "snoozed" ? <I.clock /> : <I.tray />}</div>
+          <h2>{view === "inbox" ? (sources.length ? "Inbox zero" : "No channel yet") : view === "done" ? "Nothing done yet" : "Nothing snoozed"}</h2>
+          <p className="muted">
+            {view !== "inbox"
+              ? ""
+              : sources.length
+                ? "New messages come in here by themselves, every 2 minutes."
+                : "Add a channel under Channels and style."}
+          </p>
+        </div>
+      ) : (
+        <div className="ib-list" role="listbox" aria-label="Conversations">
+          {list.map((t) => {
+            const g = view === "inbox" ? GROUPS.find((x) => x.state === t.state)?.label ?? "" : "";
+            const head = g && g !== lastGroup ? ((lastGroup = g), g) : null;
+            const s = byId.get(t.source);
+            const tag = STATE_TAG[t.state];
+            const last = t.messages.at(-1);
+            return (
+              <div key={t.id}>
+                {head && <div className="ib-group">{head}</div>}
+                <div
+                  role="option"
+                  aria-selected={cur?.id === t.id}
+                  className={`ib-row ${cur?.id === t.id ? "sel" : ""} ${t.unread ? "unread" : ""}`}
+                  onClick={() => props.onOpen(t.id)}
+                  onMouseMove={() => cur?.id !== t.id && setCursor(t.id)}
+                >
+                  <Avatar name={who(t)} s={s} />
+                  <span className="ib-rbody">
+                    <span className="ib-rtop">
+                      <span className="ib-who">{who(t)}</span>
+                      {s && <span className="ib-via">{s.label || channelName(s.channel)}</span>}
+                      <span className="ib-time">{view === "snoozed" && t.snoozeUntil ? `until ${time(t.snoozeUntil, now)}` : time(lastAt(t), now)}</span>
+                    </span>
+                    <span className="ib-subj">{t.subject || last?.text.replace(/\s+/g, " ").slice(0, 120) || "Conversation"}</span>
+                    <span className="ib-ai">
+                      {t.researching && !t.draft ? (
+                        <span className="ib-tag work">Researching</span>
+                      ) : t.draft?.state === "sending" ? (
+                        <span className="ib-tag draft">Sending…</span>
+                      ) : t.draft?.state === "failed" ? (
+                        <span className="ib-tag urg">Not sent</span>
+                      ) : t.draft && t.state !== "draft" ? (
+                        <span className="ib-tag draft">Draft ready</span>
+                      ) : tag ? (
+                        <span className={`ib-tag ${tag.cls}`}>{t.state === "draft" ? "Draft ready" : tag.label}</span>
+                      ) : null}
+                              <span className="ib-sum">
+                        <span className="ib-spark" aria-hidden>✦</span> {t.researching && !t.draft ? t.summary || "Its agent reads the conversation and checks the facts…" : t.waits && !t.draft ? t.waits : t.summary || last?.text.replace(/\s+/g, " ").slice(0, 160)}
+                      </span>
+                    </span>
+                  </span>
+                  <span className="ib-acts">
+                    <button type="button" className="icon-btn" data-tip={t.state === "done" ? "Back to Inbox · E" : "Done · E"} aria-label="Done" onClick={(e) => (e.stopPropagation(), done(t))}>
+                      <I.check />
+                    </button>
+                    <button type="button" className="icon-btn" data-tip="Snooze · H" aria-label="Snooze" onClick={(e) => (e.stopPropagation(), setSnoozing(t.id))}>
+                      <I.clock />
+                    </button>
+                  </span>
+                </div>
+                {snoozing === t.id && <SnoozeMenu onPick={(until, label) => snooze(t, until, label)} onClose={() => setSnoozing(null)} />}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <footer className="ib-keys muted">
+        <span><kbd>J</kbd><kbd>K</kbd> move</span>
+        <span><kbd>↵</kbd> open</span>
+        <span><kbd>E</kbd> done</span>
+        <span><kbd>H</kbd> snooze</span>
+        <span><kbd>Esc</kbd> back</span>
+      </footer>
+    </div>
+  );
+}
+
+function SnoozeMenu({ onPick, onClose }: { onPick: (until: number, label: string) => void; onClose: () => void }) {
+  const choices = snoozeChoices(Date.now());
+  return (
+    <div className="ib-snooze" role="menu">
+      {choices.map((c, i) => (
+        <button key={c.label} type="button" role="menuitem" onClick={() => onPick(c.until, c.label)}>
+          <kbd>{i + 1}</kbd> {c.label}
+        </button>
+      ))}
+      <button type="button" className="ghost" onClick={onClose}>
+        Cancel <kbd>Esc</kbd>
+      </button>
+    </div>
+  );
+}
+
+type Offer = Awaited<ReturnType<typeof api.inboxConnectors>>["connectors"][number];
+
+/** The person's Gmail and Slack connectors not added yet, one click each (GET /api/inbox/connectors). */
+function useOffers(): [Offer[] | null, () => void] {
+  const [offers, setOffers] = useState<Offer[] | null>(null);
+  const load = useCallback(() => {
+    api.inboxConnectors().then(
+      (r) => setOffers(r.connectors),
+      () => setOffers([]),
+    );
+  }, []);
+  useEffect(load, [load]);
+  return [offers, load];
+}
+
+/** One click adds a connector as a channel: Taskdesk reads it at once and every 2 minutes after. */
+function Offers({ offers, reload, flash }: { offers: Offer[] | null; reload: () => void; flash: (m: string) => void }) {
+  const [busy, setBusy] = useState<string | null>(null);
+  if (!offers) return <p className="muted">Looking at your connectors…</p>;
+  const add = (o: Offer) => {
+    setBusy(o.connector);
+    api.inboxAddSource({ channel: o.channel, account: o.account, label: o.label, connector: o.connector }).then(
+      (r) => (reload(), flash(r.created ? "Added. Its messages come in now." : "That channel is there already.")),
+      (e: Error) => flash(e.message),
+    ).finally(() => setBusy(null));
+  };
+  return (
+    <>
+      {offers.length > 0 && (
+        <div className="ib-offers">
+          {offers.map((o) => (
+            <button key={`${o.connector}|${o.account}`} type="button" className="btn" disabled={busy === o.connector} onClick={() => add(o)}>
+              <Badge channel={o.channel} connector={o.connector} account={o.account} small /> {o.label}
+              {o.account !== o.label && <span className="muted">{o.account}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+      <p className="muted">
+        {offers.length ? "Another account?" : "No Gmail or Slack connector to add."} Connect Gmail or Slack under Connectors (<kbd>⇧M</kbd>); it shows here then.
+      </p>
+    </>
+  );
+}
+
+function SetupCard({ flash }: { flash: (m: string) => void }) {
+  const [offers, reload] = useOffers();
+  return (
+    <div className="ib-setup">
+      <h2>Set up your Inbox</h2>
+      <p className="muted">
+        Add your mail and Slack. Taskdesk reads them every 2 minutes and keeps each conversation here with its whole thread. Every new message gets its own agent, which writes a reply draft in
+        your style for that channel. You read, edit and press Send.
+      </p>
+      <Offers offers={offers} reload={reload} flash={flash} />
+    </div>
+  );
+}
+
+/** When Taskdesk last read a channel, or why it could not. */
+function SyncLine({ s }: { s: InboxSource }) {
+  const y = s.sync;
+  if (!s.connector || !["email", "slack"].includes(s.channel)) return <span className="muted">Not read by Taskdesk (no Gmail or Slack connector)</span>;
+  if (!y?.at) return <span className="muted">Not read yet</span>;
+  if (y.ok) return <span className="muted">Read {ago(y.at)} ago</span>;
+  return <span className="ib-sync-err">{y.unsupported ? "Taskdesk cannot read this connector" : `Could not read: ${y.error ?? "failed"}`} · {ago(y.at)} ago</span>;
+}
+
+// ---------------- Channels and their writing style ----------------
+
+/** Drafts on their own: on or off, and the model they run on (default: the cheaper model of your provider). */
+function DraftSettings({ auto, flash }: { auto?: InboxAuto; flash: (m: string) => void }) {
+  const [providers, setProviders] = useState<ProviderStatus[]>([]);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (open && !providers.length) api.providers().then((r) => setProviders(r.providers), () => {});
+  }, [open, providers.length]);
+  const on = auto?.on !== false;
+  const r = auto?.resolved;
+  const prov = providers.find((p) => p.id === (auto?.provider ?? r?.provider));
+  const set = (f: { on?: boolean; provider?: string; model?: string }) => api.inboxSetAuto(f).catch((e: Error) => flash(e.message));
+  return (
+    <section className="ib-src ib-auto">
+      <div className="ib-src-head">
+        <span className="ib-auto-ico" aria-hidden>
+          ✦
+        </span>
+        <div className="ib-src-name">
+          <b>Drafts on their own</b>
+          <span className="muted">
+            {on
+              ? `Every new message gets its own agent: it researches it and writes a draft, or says what it needs. Runs on ${r ? `${niceModel(r.model)}${auto?.model ? "" : " (the cheaper model)"}` : "the cheaper model"}.`
+              : "Off: an agent works on a conversation only when you ask (Draft it for me)."}
+          </span>
+        </div>
+        <span className="ib-sp" />
+        <button type="button" className="btn sm ghost" onClick={() => setOpen((x) => !x)}>
+          {open ? "Close" : "Model"}
+        </button>
+        <button type="button" role="switch" aria-checked={on} className={`ib-switch ${on ? "on" : ""}`} onClick={() => set({ on: !on })} aria-label="Drafts on their own">
+          <i />
+        </button>
+      </div>
+      {open && (
+        <div className="row ib-auto-model">
+          <select value={auto?.provider ?? ""} onChange={(e) => set({ provider: e.target.value })} aria-label="Provider">
+            <option value="">Your default provider</option>
+            {providers.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+          <select value={auto?.model ?? ""} onChange={(e) => set({ model: e.target.value })} aria-label="Model">
+            <option value="">Cheaper model{r ? ` (${r.model})` : ""}</option>
+            {(prov?.models ?? []).map((m) => (
+              <option key={m} value={m}>
+                {m}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function Channels({ sources, auto, flash }: { sources: InboxSource[]; auto?: InboxAuto; flash: (m: string) => void }) {
+  const [adding, setAdding] = useState({ channel: "email", account: "", connector: "" });
+  const [editing, setEditing] = useState<string | null>(null);
+  const [text, setText] = useState("");
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [offers, reload] = useOffers();
+  const [syncing, setSyncing] = useState(false);
+  const syncNow = () => {
+    setSyncing(true);
+    api.inboxSync().then(
+      () => flash("Read every channel"),
+      (e: Error) => flash(e.message),
+    ).finally(() => setSyncing(false));
+  };
+  const add = () => {
+    if (!adding.account.trim()) return flash("Name the account: the address, workspace or number.");
+    api.inboxAddSource({ channel: adding.channel, account: adding.account.trim(), connector: adding.connector.trim() || undefined }).then(
+      (r) => {
+        setAdding({ ...adding, account: "", connector: "" });
+        flash(r.created ? (r.studying ? "Added. The agent studies your writing style there now." : "Added.") : "That channel is there already.");
+      },
+      (e: Error) => flash(e.message),
+    );
+  };
+  return (
+    <div className="ib-channels">
+      <p className="muted ib-lead">
+        Each channel has its own writing style: people write differently in mail and in Slack. When a channel is added, the agent reads your own sent messages there and writes a profile; every draft
+        for that channel follows it. Read it, change it, or let the agent study again.
+      </p>
+      <DraftSettings auto={auto} flash={flash} />
+      <div className="row ib-sync-row">
+        <span className="muted">Taskdesk reads your mail and Slack every 2 minutes, with each connector's own sign-in.</span>
+        <span className="ib-sp" />
+        <button type="button" className="btn sm" disabled={syncing} onClick={syncNow} title="Read every channel now">
+          <I.refresh /> {syncing ? "Reading…" : "Sync now"}
+        </button>
+      </div>
+      {sources.map((s) => (
+        <section key={s.id} className="ib-src">
+          <div className="ib-src-head">
+            <SrcBadge s={s} />
+            <div className="ib-src-name">
+              <b>{s.label || `${channelName(s.channel)}`}</b>
+              <span className="muted">
+                {s.account}
+                {s.connector ? ` · ${s.connector}` : ""}
+              </span>
+              <SyncLine s={s} />
+            </div>
+            <span className="ib-sp" />
+            <Select
+              className="ib-level"
+              tip="What the agent may do in this channel"
+              ariaLabel="Level"
+              value={String(s.level)}
+              onChange={(v) => api.inboxEditSource(s.id, { level: Number(v) }).catch((er: Error) => flash(er.message))}
+              options={LEVELS.map((l, i) => ({ value: String(i), label: `${i} · ${l}` }))}
+            />
+            <button
+              type="button"
+              className={`btn sm ${removing === s.id ? "danger" : "ghost"}`}
+              onClick={() => {
+                if (removing !== s.id) return setRemoving(s.id);
+                setRemoving(null);
+                api.inboxRemoveSource(s.id).then(() => flash("Channel removed with its threads"), (e: Error) => flash(e.message));
+              }}
+              onBlur={() => setRemoving(null)}
+            >
+              {removing === s.id ? "Click again to remove" : "Remove"}
+            </button>
+          </div>
+          <div className="ib-style">
+            <div className="ib-style-head">
+              <span className={`ib-tag ${s.styleState === "ready" ? "auto" : s.styleState === "failed" ? "urg" : s.styleState === "studying" ? "draft" : "need"}`}>
+                {s.styleState === "ready" ? "Style ready" : s.styleState === "studying" ? "Studying your style…" : s.styleState === "failed" ? "Could not study" : "Style not studied"}
+              </span>
+              {s.style && (
+                <span className="muted">
+                  {s.style.by === "person" ? "edited by you" : `from ${s.style.samples} of your messages`} · {ago(s.style.at)}
+                </span>
+              )}
+              {s.styleError && <span className="muted">{s.styleError}</span>}
+              <span className="ib-sp" />
+              {s.style && editing !== s.id && (
+                <button type="button" className="btn sm ghost" onClick={() => (setEditing(s.id), setText(s.style?.text ?? ""))}>
+                  <I.pencil /> Edit
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn sm"
+                disabled={s.styleState === "studying"}
+                onClick={() => api.inboxStudyStyle(s.id).then(() => flash("The agent studies your writing style now."), (e: Error) => flash(e.message))}
+              >
+                <I.refresh /> {s.style ? "Study again" : "Study my style"}
+              </button>
+            </div>
+            {editing === s.id ? (
+              <div className="ib-style-edit">
+                <textarea value={text} onChange={(e) => setText(e.target.value)} rows={14} autoFocus />
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    onClick={() =>
+                      api.inboxEditSource(s.id, { style: text }).then(
+                        () => (setEditing(null), flash("Style saved")),
+                        (e: Error) => flash(e.message),
+                      )
+                    }
+                  >
+                    Save
+                  </button>
+                  <button type="button" className="btn sm ghost" onClick={() => setEditing(null)}>
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : s.style ? (
+              <details className="ib-style-text">
+                <summary>Show the profile</summary>
+                <Md className="ib-profile" text={s.style.text} />
+              </details>
+            ) : (
+              <p className="muted ib-style-what">The profile covers: {STYLE_SECTIONS.map((x) => x.split(" (")[0].toLowerCase().replace("the person uses", "you use")).join(", ")}.</p>
+            )}
+          </div>
+        </section>
+      ))}
+      <section className="ib-src ib-add">
+        <b>Add a channel</b>
+        <Offers offers={offers} reload={reload} flash={flash} />
+        <details>
+          <summary className="muted">Another channel by hand</summary>
+        <div className="row">
+          <Select value={adding.channel} onChange={(v) => setAdding({ ...adding, channel: v })} ariaLabel="Channel" options={ADD_CHANNELS.map((c) => ({ value: c, label: channelName(c) }))} />
+          <input placeholder="Account (address, workspace, number)" value={adding.account} onChange={(e) => setAdding({ ...adding, account: e.target.value })} onKeyDown={(e) => e.key === "Enter" && add()} />
+          <input placeholder="Connector (optional)" value={adding.connector} onChange={(e) => setAdding({ ...adding, connector: e.target.value })} onKeyDown={(e) => e.key === "Enter" && add()} />
+          <button type="button" className="btn primary sm" onClick={add}>
+            Add
+          </button>
+        </div>
+        <p className="muted">Taskdesk reads only Gmail and Slack by itself; a channel added here gets its threads from an agent or your own script through POST /api/inbox/threads.</p>
+        </details>
+      </section>
+    </div>
+  );
+}
+
+// ---------------- One thread ----------------
+
+export function InboxThreadPane(props: {
+  id: string;
+  data: InboxState;
+  now: number;
+  onBack: () => void;
+  onOpen: (id: string) => void;
+  flash: (m: string) => void;
+}) {
+  const { id, data, now, flash } = props;
+  const brief = data.threads.find((t) => t.id === id);
+  const [full, setFull] = useState<InboxThread | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [snoozing, setSnoozing] = useState(false);
+  const box = useRef<HTMLTextAreaElement>(null);
+  const bottom = useRef<HTMLDivElement>(null);
+  const list = useMemo(() => viewThreads(data.threads, "inbox", now), [data.threads, now]);
+  const source = data.sources.find((s) => s.id === (full ?? brief)?.source);
+
+  useEffect(() => {
+    setDirty(false);
+    setFull(null);
+    setError(null);
+  }, [id]);
+  // The agent's reply box focuses itself when its chat opens; in the Inbox the keys belong to the thread first
+  // (J/K, E, H, ⌘↵). A click into the agent's box still types there.
+  useEffect(() => {
+    const free = () => {
+      const a = document.activeElement as HTMLElement | null;
+      if (a?.closest(".ib-agent")) a.blur();
+    };
+    const ts = [0, 150, 500].map((ms) => window.setTimeout(free, ms));
+    return () => ts.forEach((x) => window.clearTimeout(x));
+  }, [id]);
+  // Read the whole thread when it opens and whenever it changed.
+  useEffect(() => {
+    let live = true;
+    api.inboxThread(id).then(
+      (t) => live && setFull(t),
+      (e: Error) => live && setError(e.message),
+    );
+    return () => {
+      live = false;
+    };
+  }, [id, brief?.updatedAt]);
+  useEffect(() => {
+    if (!dirty) setDraft(full?.draft?.text ?? "");
+  }, [full?.draft?.text, full?.draft?.at, dirty]);
+  // Opening marks it read.
+  useEffect(() => {
+    if (brief?.unread) void api.inboxEditThread(id, { unread: false }).catch(() => {});
+  }, [id, brief?.unread]);
+  useEffect(() => {
+    if (full) bottom.current?.scrollIntoView({ block: "end" });
+  }, [full?.id, full?.messages.length]);
+
+  const t = full ?? (brief as InboxThread | undefined);
+  const goNext = useCallback(() => {
+    const n = neighbour(list, id);
+    if (n && n !== id) props.onOpen(n);
+    else props.onBack();
+  }, [list, id, props]);
+  const sendIt = useCallback(() => {
+    if (!t) return;
+    const text = draft.trim();
+    if (!text) return flash("Nothing to send: write a reply or ask the agent for a draft.");
+    setDirty(false);
+    api.inboxSend(t.id, text).then(
+      () => {
+        flash(`Sending via ${source ? channelName(source.channel) : "the channel"}…`);
+        goNext();
+      },
+      (e: Error) => flash(e.message),
+    );
+  }, [t, draft, source, flash, goNext]);
+  const saveDraft = useCallback(() => {
+    if (!t || !dirty) return;
+    api.inboxEditThread(t.id, { draft: draft.trim() ? draft : null }).then(() => setDirty(false), (e: Error) => flash(e.message));
+  }, [t, dirty, draft, flash]);
+  const done = useCallback(() => {
+    if (!t) return;
+    api.inboxEditThread(t.id, { state: "done", unread: false }).then(() => flash("Done"), (e: Error) => flash(e.message));
+    goNext();
+  }, [t, flash, goNext]);
+  // A: put the cursor into this conversation's own session (on the right), made when it has none yet.
+  const ask = useCallback(
+    (what = "") => {
+      if (!t) return;
+      sessionOf(t).then((task) => askAgent(task, what), (e: Error) => flash(e.message));
+    },
+    [t, flash],
+  );
+  // Shorter, More formal: straight to the session, which rewrites the draft.
+  const tell = useCallback(
+    (what: string) => {
+      if (!t) return;
+      sessionOf(t)
+        .then((task) => api.reply(task, what, "continue"))
+        .then(() => flash("The agent rewrites the draft"), (e: Error) => flash(e.message));
+    },
+    [t, flash],
+  );
+  const researchNow = useCallback(() => {
+    if (!t) return;
+    api.inboxResearch(t.id).then(() => flash("The agent researches it and writes a draft"), (e: Error) => flash(e.message));
+  }, [t, flash]);
+
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (document.querySelector(".scrim")) return;
+      const take = () => {
+        e.preventDefault();
+        e.stopPropagation();
+      };
+      // In the draft: ⌘↵ sends, Esc leaves the box (and saves).
+      if (document.activeElement === box.current) {
+        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) return take(), sendIt();
+        if (e.key === "Escape") return take(), saveDraft(), box.current?.blur();
+        return;
+      }
+      // ⌘↵ sends from anywhere in the thread; a plain ↵ never sends (one ↵ opens the thread, a second must not send it).
+      if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !typing() && t?.draft && t.draft.state !== "sending") return take(), sendIt();
+      if (typing() || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (snoozing) {
+        const n = Number(e.key);
+        const c = snoozeChoices(Date.now());
+        if (t && n >= 1 && n <= c.length) {
+          take();
+          setSnoozing(false);
+          api.inboxEditThread(t.id, { snoozeUntil: c[n - 1].until }).then(() => flash(`Snoozed: ${c[n - 1].label.toLowerCase()}`), (er: Error) => flash(er.message));
+          return goNext();
+        }
+        if (e.key === "Escape") return take(), setSnoozing(false);
+        return;
+      }
+      const k = e.key;
+      if (k === "Escape") return take(), props.onBack();
+      const i = list.findIndex((x) => x.id === id);
+      if (k === "j") return take(), list[i + 1] && props.onOpen(list[i + 1].id);
+      if (k === "k") return take(), i > 0 && props.onOpen(list[i - 1].id);
+      if (k === "r") return take(), box.current?.focus();
+      if (k === "e") return take(), done();
+      if (k === "h") return take(), setSnoozing(true);
+      if (k === "a") return take(), ask();
+    };
+    window.addEventListener("keydown", on, true);
+    return () => window.removeEventListener("keydown", on, true);
+  }, [list, id, t, snoozing, sendIt, saveDraft, done, ask, goNext, flash, props]);
+
+  if (!t) {
+    return (
+      <section className="ib-thread">
+        <div className="ib-empty">
+          <h2>{error ? "This conversation is gone" : "Loading…"}</h2>
+          <button type="button" className="btn" onClick={props.onBack}>
+            Back to the Inbox <kbd>Esc</kbd>
+          </button>
+        </div>
+      </section>
+    );
+  }
+  const shown = threadOrder(full?.messages ?? t.messages);
+  const sending = t.draft?.state === "sending";
+  return (
+    <section className="ib-thread" aria-label="Conversation">
+      <header className="ib-thread-head">
+        <button type="button" className="icon-btn" onClick={props.onBack} data-tip="Back to the Inbox · Esc" aria-label="Back">
+          <I.back />
+        </button>
+        <SrcBadge s={source} />
+        <div className="ib-thread-title">
+          <h2>{t.subject || t.people.join(", ") || "Conversation"}</h2>
+          <span className="muted">
+            {source ? sourceName(source) : ""}
+            {t.people.length ? ` · ${t.people.join(", ")}` : ""}
+          </span>
+        </div>
+        <span className="ib-sp" />
+        {t.url && (
+          <a className="icon-btn" href={t.url} target="_blank" rel="noreferrer" data-tip="Open the original" aria-label="Open the original">
+            <I.external />
+          </a>
+        )}
+        <button type="button" className="btn sm" onClick={() => setSnoozing((x) => !x)} data-tip="Snooze · H">
+          <I.clock /> Snooze <kbd>H</kbd>
+        </button>
+        <button type="button" className="btn sm" onClick={done} data-tip="Done · E">
+          <I.check /> Done <kbd>E</kbd>
+        </button>
+      </header>
+      {snoozing && (
+        <SnoozeMenu
+          onPick={(until, label) => {
+            setSnoozing(false);
+            api.inboxEditThread(t.id, { snoozeUntil: until }).then(() => flash(`Snoozed: ${label.toLowerCase()}`), (e: Error) => flash(e.message));
+            goNext();
+          }}
+          onClose={() => setSnoozing(false)}
+        />
+      )}
+      <div className="ib-msgs">
+        {t.summary && (
+          <div className="ib-summary">
+            <span className="ib-spark" aria-hidden>✦</span> {t.summary}
+          </div>
+        )}
+        {!full && <p className="muted ib-known">Loading the whole conversation…</p>}
+        {full && (full.messages.length ?? 0) > 1 && (
+          <p className="ib-known muted">
+            <span>
+              {full.messages.length} messages · since {time(full.messages[0].at, now)}
+            </span>
+          </p>
+        )}
+        {shown.map((m) => (
+          <article key={m.id} className={`ib-msg ${m.fromMe ? "me" : ""} ${m.depth ? "reply" : ""}`}>
+            <Avatar name={m.from} me={m.fromMe} />
+            <div className="ib-msg-main">
+              <header>
+                <b>{m.fromMe ? "You" : m.from.replace(/\s*<.*>$/, "")}</b>
+                {m.to && <span className="muted"> to {m.to}</span>}
+                {m.url ? (
+                  <a className="ib-at" href={m.url} target="_blank" rel="noreferrer">
+                    {time(m.at, now)}
+                  </a>
+                ) : (
+                  <span className="ib-at" title={new Date(m.at).toLocaleString()}>
+                    {time(m.at, now)}
+                  </span>
+                )}
+              </header>
+              <div className="ib-body">{m.text}</div>
+              {m.files?.length ? (
+                <div className="ib-files">
+                  {m.files.map((f) => (
+                    <span key={f} className="ib-file">
+                      <I.clip /> {f}
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </article>
+        ))}
+        <div className={`ib-draft ${t.draft?.state === "failed" ? "failed" : ""} ${t.draft ? "" : "empty"}`}>
+          <div className="ib-draft-head">
+            <span className="ib-tag draft">{t.draft ? (t.draft.by === "person" ? "Your draft" : "Draft") : "Reply"}</span>
+            {t.draft?.by === "agent" && (
+              <span className="ib-by">
+                by its agent
+                {source?.styleState === "ready" ? ` · your ${source.label || channelName(source.channel)} style` : ""}
+              </span>
+            )}
+            {t.draft?.state === "failed" && <span className="ib-err">Not sent: {t.draft.error}</span>}
+          </div>
+          {t.researching && !t.draft && (
+            <div className="ib-working">
+              <span className="ib-dots" aria-hidden>
+                <i />
+                <i />
+                <i />
+              </span>
+              The agent reads the conversation, checks the facts and writes a draft. Its reasoning shows on the right.
+            </div>
+          )}
+          {t.waits && !t.draft && (
+            <div className="ib-waits">
+              <b>The agent needs you</b>
+              <span>{t.waits}</span>
+            </div>
+          )}
+          <textarea
+            ref={box}
+            value={draft}
+            disabled={sending}
+            placeholder={t.draft ? "" : t.researching ? "Or write it yourself…" : "Write a reply yourself, or let the agent draft it…"}
+            onChange={(e) => (setDraft(e.target.value), setDirty(true))}
+            onBlur={saveDraft}
+            rows={Math.min(16, Math.max(3, draft.split("\n").length + 1))}
+          />
+          <div className="ib-draft-acts">
+            <button type="button" className="btn primary sm" disabled={sending || !draft.trim()} onClick={sendIt} data-tip="Send · ⌘↵">
+              {sending ? "Sending…" : t.draft?.state === "failed" ? "Send again" : "Send"} <kbd>⌘↵</kbd>
+            </button>
+            <button type="button" className="btn sm" onClick={() => box.current?.focus()} data-tip="Edit · R">
+              Edit <kbd>R</kbd>
+            </button>
+            {t.draft ? (
+              <>
+                <button type="button" className="btn sm ghost" onClick={() => tell("Make the draft shorter, same style.")}>
+                  Shorter
+                </button>
+                <button type="button" className="btn sm ghost" onClick={() => tell("Make the draft a bit more formal, same style otherwise.")}>
+                  More formal
+                </button>
+                <button type="button" className="btn sm ghost" onClick={() => ask("Rewrite the draft: ")} data-tip="Ask for other changes · A">
+                  Other changes <kbd>A</kbd>
+                </button>
+              </>
+            ) : (
+              <button type="button" className="btn sm ghost" onClick={researchNow} disabled={!!t.researching}>
+                {t.waits ? "Draft anyway" : "Draft it for me"}
+              </button>
+            )}
+            <span className="ib-sp" />
+            {t.draft && (
+              <button
+                type="button"
+                className="icon-btn ib-discard"
+                title="Discard the draft"
+                aria-label="Discard the draft"
+                onClick={() => {
+                  setDirty(false);
+                  api.inboxEditThread(t.id, { draft: null }).catch((e: Error) => flash(e.message));
+                }}
+              >
+                <I.trash />
+              </button>
+            )}
+          </div>
+          {t.draft?.note && <div className="ib-used">Used: {t.draft.note}</div>}
+        </div>
+        <div ref={bottom} />
+      </div>
+    </section>
+  );
+}
+
+/** The right side of a conversation that has no session yet (from before drafts on their own, or with them off). */
+export function InboxNoSession({ id, data, flash }: { id: string; data: InboxState; flash: (m: string) => void }) {
+  const t = data.threads.find((x) => x.id === id);
+  const [busy, setBusy] = useState(false);
+  const model = data.auto?.resolved?.model;
+  return (
+    <div className="ib-nosession">
+      <div className="ib-empty-ico">
+        <I.message />
+      </div>
+      <h3>No agent on this conversation yet</h3>
+      <p className="muted">
+        Its own agent reads the whole conversation, researches what it needs and writes a reply in your style. You see its reasoning here and can ask it anything about this conversation.
+      </p>
+      <div className="row">
+        <button
+          type="button"
+          className="btn primary sm"
+          disabled={busy || !t}
+          onClick={() => {
+            if (!t) return;
+            setBusy(true);
+            api.inboxResearch(t.id).then(
+              () => flash("The agent researches it and writes a draft"),
+              (e: Error) => (setBusy(false), flash(e.message)),
+            );
+          }}
+        >
+          Research and draft
+        </button>
+        <button
+          type="button"
+          className="btn sm"
+          disabled={busy || !t}
+          onClick={() => {
+            if (!t) return;
+            setBusy(true);
+            api.inboxSession(t.id).then(
+              () => {},
+              (e: Error) => (setBusy(false), flash(e.message)),
+            );
+          }}
+        >
+          Just open a chat
+        </button>
+      </div>
+      {model && <p className="muted ib-model-line">Runs on {niceModel(model)}. Change it in Inbox › Channels and style.</p>}
+    </div>
+  );
+}
+
+/** The sidebar's count and the page's data, kept fresh by the `inbox` live message. */
+export function useInbox(on: boolean): [InboxState | null, () => void] {
+  const [data, setData] = useState<InboxState | null>(null);
+  const load = useCallback(() => {
+    api.inbox().then(setData, () => {});
+  }, []);
+  useEffect(() => {
+    if (!on) return;
+    load();
+    const h = () => load();
+    window.addEventListener(INBOX_EVENT, h);
+    const iv = setInterval(load, 120_000);
+    return () => {
+      window.removeEventListener(INBOX_EVENT, h);
+      clearInterval(iv);
+    };
+  }, [on, load]);
+  return [data, load];
+}
+export const INBOX_EVENT = "taskdesk:inbox";
+export type { InboxData };

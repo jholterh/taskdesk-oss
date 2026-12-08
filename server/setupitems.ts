@@ -38,7 +38,7 @@ export const SETUP_ITEMS: SetupItem[] = [
     about: 'The account the agents think with: Claude, Codex, OpenRouter or a local model.',
     manual: { open: 'accounts', label: 'Open accounts', steps: ['Settings › Accounts (⇧A)', 'Add a Claude account, or add another provider (Codex, OpenRouter, Ollama, LM Studio).'] },
     agent: {
-      how: 'Check `GET /api/setup` (login) and `GET /api/providers`. With no account: a Claude login needs the person (`claude setup-token` in the embedded terminal, or the Accounts page); another provider\'s key goes into the key store only (`taskdesk secret set <NAME>`, hidden input), then add the provider.',
+      how: 'Check `GET /api/setup` (login) and `GET /api/providers`. With no account: a Claude login needs the person (`claude setup-token` in the embedded terminal, or the Accounts page); another provider\'s key goes into the key store only (`taskdesk secret set <NAME>`, hidden input), then add the provider with its defaults (`POST /api/providers` with only `kind`); a custom endpoint or another address needs an admin on a shared server.',
       you: 'Sign in to Claude, or type an API key into a hidden prompt',
       check: '`GET /api/providers`: the provider\'s status is ok; one short test turn answers',
     },
@@ -63,13 +63,13 @@ export const SETUP_ITEMS: SetupItem[] = [
     manual: {
       label: 'Show steps',
       steps: [
-        'Windows: download and run TaskdeskSetup.exe (github.com/linedesk/taskdesk/releases/download/desktop/TaskdeskSetup.exe), then enter your server\'s address. It updates itself.',
-        'Mac: git clone https://github.com/linedesk/taskdesk.git ~/Source/taskdesk, then in that folder ./scripts/install.sh (agents on this computer) or TASKDESK_URL=https://<your server> ./scripts/install.sh (agents on a server). Open ~/Applications/Taskdesk.app.',
+        'Windows: download and run TaskdeskSetup.exe (github.com/taskdeskdev/taskdesk/releases/download/desktop/TaskdeskSetup.exe), then enter your server\'s address. It updates itself.',
+        'Mac: git clone https://github.com/taskdeskdev/taskdesk.git ~/Source/taskdesk, then in that folder ./scripts/install.sh (agents on this computer) or TASKDESK_URL=https://<your server> ./scripts/install.sh (agents on a server). Open ~/Applications/Taskdesk.app.',
         'The item ticks itself the first time the app opens Taskdesk.',
       ],
     },
     agent: {
-      how: 'Windows (only with a server): give the person the installer link (github.com/linedesk/taskdesk/releases/download/desktop/TaskdeskSetup.exe); on the first start it asks for this server\'s https address. Mac: the app is ~/Applications/Taskdesk.app (install.sh makes it); if it is missing, run `./scripts/install.sh` in ~/.taskdesk/app, then `open ~/Applications/Taskdesk.app`. Server: while the Mac is paired, run the install on it with `run_on_mac` (clone to ~/Source/taskdesk if missing, then `TASKDESK_URL=<this server\'s https address> ./scripts/install.sh`); else give the person that one command for their Mac\'s terminal. Taskdesk records the first request from the app.',
+      how: 'Windows (only with a server): give the person the installer link (github.com/taskdeskdev/taskdesk/releases/download/desktop/TaskdeskSetup.exe); on the first start it asks for this server\'s https address. Mac: the app is ~/Applications/Taskdesk.app (install.sh makes it); if it is missing, run `./scripts/install.sh` in ~/.taskdesk/app, then `open ~/Applications/Taskdesk.app`. Server: while the Mac is paired, run the install on it with `run_on_mac` (clone to ~/Source/taskdesk if missing, then `TASKDESK_URL=<this server\'s https address> ./scripts/install.sh`); else give the person that one command for their Mac\'s terminal. Taskdesk records the first request from the app.',
       you: 'Windows: run the installer and enter the server address. Mac: nothing when agents run on it; for a server, paste one command into the Terminal',
       check: '`GET /api/setup-items`: desktop is done (Taskdesk saw a request from the desktop app)',
     },
@@ -174,7 +174,7 @@ export const SETUP_ITEMS: SetupItem[] = [
     id: 'cua',
     title: 'Computer use (Cua Driver)',
     optional: true,
-    about: 'Agents use the apps on this Mac in the background, without taking your mouse. Mac only for now.',
+    about: 'Agents use the apps on this Mac in the background, without taking your mouse. (On a Windows PC the desktop app installs it by itself.)',
     only: 'mac',
     manual: { label: 'Show steps', steps: ['Cua Driver comes with Taskdesk\'s install. If it is missing, run ./scripts/install.sh again.', 'In a terminal: cua-driver permissions grant. It walks you through Accessibility and Screen Recording for Cua Driver in System Settings › Privacy & Security.', 'Then: taskdesk add cua-driver.'] },
     agent: {
@@ -206,14 +206,14 @@ export const SETUP_ITEMS: SetupItem[] = [
       open: 'mac',
       label: 'Open Your computer',
       steps: [
-        'Windows: install the desktop app (TaskdeskSetup.exe from github.com/linedesk/taskdesk/releases/download/desktop/TaskdeskSetup.exe) and enter this server\'s address. Tailscale on, signed in to your own login. The app pairs by itself while it is open.',
+        'Windows: install the desktop app (TaskdeskSetup.exe from github.com/taskdeskdev/taskdesk/releases/download/desktop/TaskdeskSetup.exe) and enter this server\'s address. Tailscale on, signed in to your own login. The app pairs by itself while it is open.',
         'Linux: build the desktop app from a Taskdesk checkout (node scripts/build-windows.mjs --zip) and start it with --server=<this server>; Tailscale as on Windows.',
         'Mac: in the Taskdesk folder, TASKDESK_URL=<this server> ./scripts/install.sh',
         'Settings › Your computer (⇧D) here: trust it. On Windows and Linux the desktop app also asks once per task before an agent runs something there.',
       ],
     },
     agent: {
-      how: 'Windows or Linux: the desktop app is the computer\'s end (it pairs by itself while it is open and Tailscale is signed in to the person\'s login): give the installer link (Windows: github.com/linedesk/taskdesk/releases/download/desktop/TaskdeskSetup.exe; Linux: `node scripts/build-windows.mjs --zip` in a Taskdesk checkout, then `Taskdesk --server=<address>`) and this server\'s https address. Mac: give the one install command (with this server\'s URL). Then wait for the computer in `GET /api/mac` and ask the person to trust it (⇧D); only they can (an agent cannot).',
+      how: 'Windows or Linux: the desktop app is the computer\'s end (it pairs by itself while it is open and Tailscale is signed in to the person\'s login): give the installer link (Windows: github.com/taskdeskdev/taskdesk/releases/download/desktop/TaskdeskSetup.exe; Linux: `node scripts/build-windows.mjs --zip` in a Taskdesk checkout, then `Taskdesk --server=<address>`) and this server\'s https address. Mac: give the one install command (with this server\'s URL). Then wait for the computer in `GET /api/mac` and ask the person to trust it (⇧D); only they can (an agent cannot).',
       you: 'Install the desktop app (Windows, Linux) or run one command (Mac); one click to trust it',
       check: '`GET /api/mac`: online; one harmless `run_on_mac` works (Mac: kit.doctor; Windows, Linux: a file.read of a file in the home folder)',
     },
@@ -228,13 +228,13 @@ export const SETUP_ITEMS: SetupItem[] = [
       label: 'Show QR code',
       steps: [
         'iPhone: the app is not in the App Store yet. TestFlight, if your team offers it, or build it on a Mac with Xcode (SETUP.md, "iPhone and iPad app"): iPhone on the cable, then pnpm mobile:install in ~/Source/taskdesk.',
-        'Android: from Google Play (play.google.com/store/apps/details?id=dev.taskdesk.mobile), or without Play the APK on github.com/linedesk/taskdesk/releases/tag/android-preview (docs/android.md).',
+        'Android: from Google Play (play.google.com/store/apps/details?id=dev.taskdesk.mobile), or without Play the APK on github.com/taskdeskdev/taskdesk/releases/tag/android-preview (docs/android.md).',
         'Tailscale on the phone, in the same tailnet.',
         'Settings › Phone app (⇧I) shows the QR code: scan it on the app\'s pairing screen, then confirm in the app. On the iPhone the Camera app opens it too; on Android scan it in the app, not with the camera app.',
       ],
     },
     agent: {
-      how: 'Android: point to Google Play (dev.taskdesk.mobile), or without Play the APK on the release android-preview (docs/android.md). iPhone: TestFlight when the team has it, else: Check that the Mac has Xcode with the iOS platform and xcodegen (`brew install xcodegen`); install what is missing (through `run_on_mac` on a server). The person plugs the phone in, unlocked, with Developer Mode on; then run `pnpm mobile:install` in their Taskdesk checkout on the Mac (`TASKDESK_TEAM=<their Apple team id>` and `TASKDESK_BUNDLE_ID=<a bundle id of theirs>` when the default one is taken; on a server add `TASKDESK_PAIR=skip`). Then get the pairing link (`GET /api/mobile/pair`) and show it as a QR code on a card (media). Push needs their own APNs key (`scripts/push-key.sh`, they type it).',
+      how: 'Android: point to Google Play (dev.taskdesk.mobile), or without Play the APK on the release android-preview (docs/android.md). iPhone: TestFlight when the team has it, else: Check that the Mac has Xcode with the iOS platform and xcodegen (`brew install xcodegen`); install what is missing (through `run_on_mac` on a server). The person plugs the phone in, unlocked, with Developer Mode on; then run `pnpm mobile:install` in their Taskdesk checkout on the Mac (`TASKDESK_TEAM=<their Apple team id>` and `TASKDESK_BUNDLE_ID=<a bundle id of theirs>` when the default one is taken; on a server add `TASKDESK_PAIR=skip`). Then the person opens the pairing QR code with ⇧I (it carries the phone key, so agents never fetch it). Push needs their own APNs key (`scripts/push-key.sh`, they type it).',
       you: 'Android: install the app from Google Play. iPhone: TestFlight, or sign in to Xcode with your Apple ID, plug in the iPhone and allow Developer Mode. Then scan the QR code on the app\'s pairing screen',
       check: 'The phone shows up (`GET /api/setup-items`: iphone done) and a test push arrives',
     },

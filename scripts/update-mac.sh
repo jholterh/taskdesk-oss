@@ -59,6 +59,7 @@ export TASKDESK_PROGRESS_FILE="${TASKDESK_PROGRESS_FILE:-}"
 LAST_ERR=""
 on_exit() {
   local rc=$?
+  release_lock
   [ "$rc" = 0 ] && return
   # install.sh's own fail() already said why.
   grep -q '"phase":"failed"' "${TASKDESK_PROGRESS_FILE:-/nonexistent}" 2>/dev/null && return
@@ -66,6 +67,40 @@ on_exit() {
 }
 trap on_exit EXIT
 fail_say() { LAST_ERR="$*"; say "$@" >&2; }
+# One update at a time: two runs (the 5-minute job and Update Now, or two quick merges) would check out under each other
+# and build the app in the same ~/.taskdesk/app-build, which leaves a broken Taskdesk.app behind. A lock directory with
+# the owner's pid (macOS has no flock); a lock whose pid is gone is taken over. The job's quiet run leaves it to the run
+# that holds it (the next run in 5 minutes picks up what is still new); a run started by hand waits for it.
+LOCK_DIR="$HOME/.taskdesk/update.lock"
+LOCK_WAIT="${TASKDESK_UPDATE_LOCK_WAIT:-1800}"
+LOCKED=0
+release_lock() {
+  [ "$LOCKED" = 1 ] && [ "$(cat "$LOCK_DIR/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK_DIR"
+  LOCKED=0
+}
+take_lock() {
+  local waited=0 pid
+  mkdir -p "$(dirname "$LOCK_DIR")"
+  until mkdir "$LOCK_DIR" 2>/dev/null; do
+    pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    # Gone, or never written (a run that stopped between mkdir and writing its pid; give a live one a moment).
+    if { [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null; } || { [ -z "$pid" ] && [ -n "$(find "$LOCK_DIR" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }; then
+      rm -rf "$LOCK_DIR"
+      continue
+    fi
+    if [ "$AUTO" = 1 ]; then exit 0; fi
+    [ "$waited" = 0 ] && say "another update is running (pid ${pid:-?}): waiting for it"
+    if [ "$waited" -ge "$LOCK_WAIT" ]; then
+      fail_say "another update (pid ${pid:-?}) is still running after $(( LOCK_WAIT / 60 )) min. If none runs: rm -rf $LOCK_DIR"
+      exit 1
+    fi
+    sleep 2
+    waited=$(( waited + 2 ))
+  done
+  printf '%s\n' "$$" > "$LOCK_DIR/pid"
+  LOCKED=1
+}
+take_lock
 # shellcheck source=scripts/update-channel.sh
 . "$HERE/scripts/update-channel.sh"
 CHANNEL_FILE="$HOME/.taskdesk/update-channel"
@@ -76,13 +111,19 @@ EXISTING=0
 [ -d "$APP_DIR/.git" ] && EXISTING=1
 if [ ! -d "$APP_DIR/.git" ]; then
   [ "$AUTO" = 1 ] && { say "no copy in $APP_DIR yet: run scripts/update-mac.sh once by hand"; exit 0; }
-  URL="${UPDATE_FROM:-$(git -C "$HERE" remote get-url origin 2>/dev/null || echo https://github.com/linedesk/taskdesk.git)}"
+  URL="${UPDATE_FROM:-$(git -C "$HERE" remote get-url origin 2>/dev/null || echo https://github.com/taskdeskdev/taskdesk.git)}"
   echo "Creating Taskdesk's own copy in $APP_DIR (from $URL)"
   mkdir -p "$(dirname "$APP_DIR")"
   git clone --quiet "$URL" "$APP_DIR"
   FIRST=1
 fi
 g() { git -C "$APP_DIR" "$@"; }
+# The repository moved from github.com/linedesk/taskdesk (before that linedesk/taskdesk-oss) to github.com/taskdeskdev/taskdesk (07.12.2026). GitHub forwards
+# the old address; this points the copy at the new one. Remove after 2027-06-30.
+case "$(g remote get-url origin 2>/dev/null)" in
+  https://github.com/linedesk/taskdesk | https://github.com/linedesk/taskdesk.git | https://github.com/linedesk/taskdesk-oss | https://github.com/linedesk/taskdesk-oss.git) g remote set-url origin https://github.com/taskdeskdev/taskdesk.git ;;
+  git@github.com:linedesk/taskdesk.git | git@github.com:linedesk/taskdesk-oss.git) g remote set-url origin git@github.com:taskdeskdev/taskdesk.git ;;
+esac
 
 if [ -n "$(g status --porcelain --untracked-files=no)" ]; then
   fail_say "$APP_DIR has local changes. It only runs merged code: work in your own checkout, then git -C \"$APP_DIR\" checkout -- . and run this again."
@@ -134,6 +175,8 @@ grep -qF "<string>$APP_DIR/server/index.ts</string>" "$PLIST" 2>/dev/null && SER
 
 if [ "$BEFORE" = "$NEW" ] && [ "$SERVES_HERE" = 1 ] && [ "$FIRST" = 0 ] && [ "${FORCE:-0}" != 1 ]; then
   [ "$AUTO" = 1 ] || echo "Already up to date ($(g rev-parse --short HEAD), channel $CHANNEL). FORCE=1 installs again anyway."
+  # Cua Driver's own updates do not wait for one of Taskdesk (at most once a day, scripts/cua-maintain.sh).
+  [ -x "$APP_DIR/scripts/cua-maintain.sh" ] && "$APP_DIR/scripts/cua-maintain.sh" >/dev/null 2>&1 || true
   progress latest
   exit 0
 fi

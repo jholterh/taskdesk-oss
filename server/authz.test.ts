@@ -226,6 +226,20 @@ describe('phone tokens (mobile.ts)', () => {
         r.end();
       });
       assert.equal(tooLarge, 413);
+      // A chat reads like on the web (authz.ts `can`): a teammate's task yes, someone else's WhatsApp chat never,
+      // and the task list leaves it out for everyone.
+      const { createTask } = await import('./store.ts');
+      const shared = createTask({ prompt: 'shared work', cwd: data, model: 'm', owner: 'ann' });
+      const chat = createTask({ prompt: 'whatsapp', cwd: data, model: 'm', owner: 'ann', channel: 'whatsapp' });
+      assert.equal(await get(`/api/tasks/${shared.id}/events`), 200);
+      assert.equal(await get(`/api/tasks/${chat.id}/events`), 404);
+      const ids = (await (await fetch(`http://127.0.0.1:${port}/api/tasks`, { headers: { authorization: `Bearer ${mobileTokenFor('bob')}` } })).json()).map((t: { id: string }) => t.id);
+      assert.ok(ids.includes(shared.id) && !ids.includes(chat.id));
+      const annEvents = await fetch(`http://127.0.0.1:${port}/api/tasks/${chat.id}/events`, { headers: { authorization: `Bearer ${mobileTokenFor('ann')}` } });
+      assert.equal(annEvents.status, 200);
+      // The phone apps read the chat from /api/bots (the Personal Assistant), never in the task list, also its owner.
+      const annIds = (await (await fetch(`http://127.0.0.1:${port}/api/tasks`, { headers: { authorization: `Bearer ${mobileTokenFor('ann')}` } })).json()).map((t: { id: string }) => t.id);
+      assert.ok(annIds.includes(shared.id) && !annIds.includes(chat.id));
       assert.deepEqual(seen, [bob, bob, bob, bob, bob]);
     } finally {
       s.close();
@@ -264,7 +278,7 @@ async function startService(name: string, multiplayer: boolean, extraEnv: Record
   });
   const td = path.join(dir, 'data');
   fs.mkdirSync(td);
-  fs.writeFileSync(path.join(td, 'tasks.json'), JSON.stringify([task('annt', 'ann'), task('bobt', 'bob'), task('oldt')]));
+  fs.writeFileSync(path.join(td, 'tasks.json'), JSON.stringify([task('annt', 'ann'), task('bobt', 'bob'), task('oldt'), { ...task('incb', 'bob'), incognito: true }]));
   if (multiplayer) fs.writeFileSync(path.join(td, 'people.json'), JSON.stringify(PEOPLE));
   // No keep-awake (it would change this machine's sleep setting) and a fixed name.
   fs.writeFileSync(path.join(td, 'settings.json'), JSON.stringify({ name: 'Alex', keepAwake: false, onboardedAt: 1 }));
@@ -284,6 +298,8 @@ async function startService(name: string, multiplayer: boolean, extraEnv: Record
     env: {
       PATH: process.env.PATH, HOME: home, TASKDESK_DATA: td, TASKDESK_PORT: String(port), TASKDESK_SOCKET: sock, TASKDESK_ADMIN_SOCKET: admin,
       TASKDESK_MOBILE: '0', TASKDESK_CLAUDE: '/usr/bin/false', TASKDESK_PEOPLE_HOME: peopleHome, TASKDESK_DEMO: '1',
+      // The nightly care task each person gets (retro.ts) would add tasks of its own to the lists these tests compare.
+      TASKDESK_RETRO: 'off',
       TASKDESK_RUNAS_SUDO: path.join(dir, 'sudo'), TASKDESK_RUNAS_WRAPPER: path.join(dir, 'taskdesk-as'),
       ...extraEnv,
     },
@@ -361,13 +377,13 @@ describe('service: multiplayer', () => {
     assert.equal((await as(null, 'GET', '/api/tasks', undefined, { 'X-Taskdesk-Person': 'ann', Tailscale_User_Login: 'ann@example.com' })).status, 403);
     const list = await as('ann@example.com', 'GET', '/api/tasks');
     assert.equal(list.status, 200);
-    assert.deepEqual(list.json().map((t: { id: string }) => t.id).sort(), ['annt', 'bobt', 'oldt']);
+    assert.deepEqual(list.json().map((t: { id: string }) => t.id).sort(), ['annt', 'bobt', 'incb', 'oldt']);
   });
 
   test('/api/me', async () => {
     // incognito: whether this server can run incognito tasks (the test wrapper has no box).
     const { people, caps: annCaps, ...ann } = (await as('ann@example.com', 'GET', '/api/me')).json();
-    assert.deepEqual(ann, { person: 'ann', name: 'Ann', admin: true, multiplayer: true, incognito: false, workingChip: false, voice: true });
+    assert.deepEqual(ann, { person: 'ann', name: 'Ann', admin: true, multiplayer: true, addsAccounts: true, incognito: false, workingChip: false, voice: true });
     // What is set up here (caps.ts), per person: the admin flag is theirs.
     assert.equal(annCaps.multiplayer, true);
     assert.equal(annCaps.admin, true);
@@ -375,7 +391,7 @@ describe('service: multiplayer', () => {
     assert.deepEqual(people.map((p: Record<string, unknown>) => Object.keys(p).filter((k) => k !== 'color').sort()), [['admin', 'id', 'name'], ['admin', 'id', 'name']]);
     assert.deepEqual(people.map((p: { id: string }) => p.id).sort(), ['ann', 'bob']);
     const { people: _p, caps: bobCaps, ...bob } = (await as('BOB@example.com', 'GET', '/api/me')).json();
-    assert.deepEqual(bob, { person: 'bob', name: 'Bob', admin: false, multiplayer: true, incognito: false, workingChip: false, voice: true });
+    assert.deepEqual(bob, { person: 'bob', name: 'Bob', admin: false, multiplayer: true, addsAccounts: true, incognito: false, workingChip: false, voice: true });
     assert.equal(bobCaps.admin, false);
   });
 
@@ -440,6 +456,50 @@ describe('service: multiplayer', () => {
     assert.equal(msg.person, 'ann');
   });
 
+  test('only who may change a task runs a command like /compact in it; a path is no command', async () => {
+    // An incognito task gets a teammate's text as it is: Ann may not run a command there.
+    const r = await as('ann@example.com', 'POST', '/api/tasks/incb/reply', { text: '/compact', mode: 'wait' });
+    assert.equal(r.status, 403, r.body);
+    assert.match(r.json().error, /can run \/compact in this task/);
+    assert.equal((await as('ann@example.com', 'POST', '/api/tasks/incb/reply', { text: '\n  /some-skill now', mode: 'wait' })).status, 403);
+    assert.equal((await as('ann@example.com', 'POST', '/api/tasks/incb/reply', { text: '/tmp/x.log is broken', mode: 'wait' })).status, 200);
+    const events = (await as('bob@example.com', 'GET', '/api/tasks/incb/events')).json() as { kind: string; text?: string }[];
+    assert.ok(!events.some((e) => e.kind === 'user' && e.text === '/compact'), 'the refused command is not in the chat');
+    // In an owned task a teammate's message goes in behind "[Ann wrote this, not Bob …]": text, so it passes.
+    assert.equal((await as('ann@example.com', 'POST', '/api/tasks/bobt/reply', { text: '/help me with this', mode: 'wait' })).status, 200);
+  });
+
+  test('media: a person gets their own files and what the owner showed in a task they may read, never by naming a path', async () => {
+    const media = (login: string, p: string) => as(login, 'GET', `/media?path=${encodeURIComponent(p)}`);
+    // A walkthrough in Bob's home: his alone.
+    const shots = path.join(svc.peopleHome, 'td-bob', 'ui-walkthroughs');
+    fs.mkdirSync(shots, { recursive: true });
+    const shot = path.join(shots, 'secret.png');
+    fs.writeFileSync(shot, 'png');
+    assert.equal((await media('bob@example.com', shot)).status, 200);
+    assert.equal((await media('ann@example.com', shot)).status, 404);
+    // Ann writes its path into a task she may read (her own, and Bob's): that unlocks nothing.
+    assert.equal((await as('ann@example.com', 'POST', '/api/tasks/annt/reply', { text: `see ${shot}`, mode: 'wait' })).status, 200);
+    assert.equal((await as('ann@example.com', 'POST', '/api/tasks/bobt/reply', { text: `see ${shot}`, mode: 'wait' })).status, 200);
+    assert.equal((await media('ann@example.com', shot)).status, 404);
+    // An upload goes into the person's own folder: Ann gets hers, Bob does not.
+    const up = (await as('ann@example.com', 'POST', '/api/upload?name=photo.png', 'png')).json() as { path: string };
+    assert.ok(up.path.startsWith(path.join(svc.td, 'uploads', 'people', 'ann') + path.sep), up.path);
+    assert.equal((await media('ann@example.com', up.path)).status, 200);
+    assert.equal((await media('bob@example.com', up.path)).status, 404);
+    // Bob's home folder as a link to the uploads: Ann's files do not become his.
+    const bobUploads = path.join(svc.peopleHome, 'td-bob', '.taskdesk', 'uploads');
+    fs.mkdirSync(path.dirname(bobUploads), { recursive: true });
+    fs.symlinkSync(path.join(svc.td, 'uploads'), bobUploads);
+    assert.equal((await media('bob@example.com', up.path)).status, 404);
+    assert.equal((await media('bob@example.com', path.join(bobUploads, path.relative(path.join(svc.td, 'uploads'), up.path)))).status, 404);
+    // Ann sends her upload in Bob's task (a Bot's thread): Bob sees it there. Bob shows his walkthrough: Ann sees it.
+    assert.equal((await as('ann@example.com', 'POST', '/api/tasks/bobt/reply', { text: `Look:\n- ${up.path} (image #1)`, mode: 'wait' })).status, 200);
+    assert.equal((await media('bob@example.com', up.path)).status, 200);
+    assert.equal((await as('bob@example.com', 'POST', '/api/tasks/bobt/reply', { text: `Look:\n- ${shot}`, mode: 'wait' })).status, 200);
+    assert.equal((await media('ann@example.com', shot)).status, 200);
+  });
+
   test('a new task belongs to the person who started it, in their home', async () => {
     const out = await as('bob@example.com', 'POST', '/api/tasks', { prompt: 'Do it', cwd: path.join(svc.peopleHome, 'td-ann/Source') });
     assert.equal(out.status, 400);
@@ -482,7 +542,7 @@ describe('service: multiplayer', () => {
     const lines = () => fs.readFileSync(svc.runasLog, 'utf8').split('\n').filter((l) => / git td-run-/.test(l));
     const before = fs.existsSync(svc.runasLog) ? lines().length : 0;
     const r = await as('bob@example.com', 'GET', `/api/folder-info?cwd=${encodeURIComponent('~/Source')}`);
-    assert.deepEqual(r.json(), { exists: true, branch: 'main', changed: 2, ahead: 2 });
+    assert.deepEqual(r.json(), { exists: true, instructions: false, branch: 'main', changed: 2, ahead: 2 });
     const info = await as('ann@example.com', 'GET', '/api/tasks/bobt/info');
     assert.deepEqual(info.json(), { branch: 'main', changed: 2, ahead: 2 });
     const runs = lines().slice(before);
@@ -640,8 +700,9 @@ describe('service: single-user stays as before', () => {
 
   test('TCP works, /api/me says single-user, every action allowed', async () => {
     const h = { host: '127.0.0.1', 'x-taskdesk': '1' };
-    const { caps, ...me } = (await req({ port: svc.port }, 'GET', '/api/me', h)).json();
-    assert.deepEqual(me, { person: null, multiplayer: false, workingChip: false, voice: true });
+    const { caps, name, ...me } = (await req({ port: svc.port }, 'GET', '/api/me', h)).json();
+    assert.deepEqual(me, { person: null, multiplayer: false, addsAccounts: true, workingChip: false, voice: true });
+    assert.equal(typeof name, 'string', 'the sidebar names the single person too');
     assert.equal(caps.admin, true);
     assert.equal(caps.multiplayer, false);
     assert.deepEqual((await req({ port: svc.port }, 'GET', '/api/people', h)).json(), []);

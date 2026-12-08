@@ -1,12 +1,13 @@
 // The person's settings: name, the welcome tour, keep awake.
 import type { Router } from './router.ts';
 import { json, readBody, route } from './router.ts';
-import { getSettings, saveSettings, useMacOf } from '../settings.ts';
+import { getSettings, languageOf, memoryModeOf, saveSettings, useMacOf } from '../settings.ts';
 import { awakeSettingChanged } from '../awake.ts';
 import { isAdmin } from '../authz.ts';
 import { ROUTE_MODES, type RouteMode } from '../modelroute.ts';
 import { actingPerson } from '../authz.ts';
 import { isMultiplayer } from '../people.ts';
+import { applyMode } from '../memory.ts';
 import { STAR_REPO, isStarred, starRepo } from '../githubstar.ts';
 
 export function register(router: Router) {
@@ -73,12 +74,25 @@ export function register(router: Router) {
           if (!['off', 'busy', 'prefer'].includes(body.useMac)) return json(res, 400, { error: 'useMac must be off, busy or prefer' });
           return json(res, 200, saveSettings({ useMac: useMacOf(body.useMac) }));
         }
+        // Which memory the agents use (memory.ts) is each person's own too; their agents may change it.
+        if (typeof body.memory === 'string' && Object.keys(body).length === 1) {
+          if (!['taskdesk', 'native', 'off'].includes(body.memory)) return json(res, 400, { error: 'memory must be taskdesk, native or off' });
+          const saved = saveSettings({ memory: memoryModeOf(body.memory) });
+          // Claude Code outside Taskdesk follows at once (adopt or its own folder back).
+          void applyMode(isMultiplayer() ? (actingPerson(ctx)?.id ?? null) : null);
+          return json(res, 200, saved);
+        }
         // "Show Bots" is each person's own too (off hides Bots for them; their Bots keep waking up).
         if (typeof body.bots === 'boolean' && Object.keys(body).length === 1) return json(res, 200, saveSettings({ bots: body.bots }));
         // Closing the apps box is each person's own too.
         if (typeof body.appsBoxClosed === 'boolean' && Object.keys(body).length === 1) return json(res, 200, saveSettings({ appsBoxClosed: body.appsBoxClosed }));
         // Voice input (mic, ⌃⌥R, hold fn, the iPhone's mic) is each person's own too.
         if (typeof body.voice === 'boolean' && Object.keys(body).length === 1) return json(res, 200, saveSettings({ voice: body.voice }));
+        // UI language (web/i18n.ts) is each person's own too.
+        if (typeof body.language === 'string' && Object.keys(body).length === 1) {
+          if (body.language !== 'en' && body.language !== 'de') return json(res, 400, { error: 'language must be en or de' });
+          return json(res, 200, saveSettings({ language: languageOf(body.language) }));
+        }
         if (typeof body.workingChip === 'boolean' && Object.keys(body).length === 1) return json(res, 200, saveSettings({ workingChip: body.workingChip }));
         if (!isAdmin(ctx)) {
           if (typeof body.onboarded === 'boolean') return json(res, 200, saveSettings({ onboardedAt: body.onboarded ? Date.now() : null }));
@@ -90,8 +104,10 @@ export function register(router: Router) {
         if (body.onboarded === true) patch.onboardedAt = Date.now();
         if (body.onboarded === false) patch.onboardedAt = null;
         if (typeof body.keepAwake === 'boolean') patch.keepAwake = body.keepAwake;
+        if (typeof body.awakeServer === 'boolean') patch.awakeServer = body.awakeServer;
+        if (typeof body.awakeComputerUse === 'boolean') patch.awakeComputerUse = body.awakeComputerUse;
         const saved = saveSettings(patch);
-        if (patch.keepAwake !== undefined) awakeSettingChanged();
+        if (patch.keepAwake !== undefined || patch.awakeServer !== undefined || patch.awakeComputerUse !== undefined) awakeSettingChanged();
         return json(res, 200, saved);
       }
     }

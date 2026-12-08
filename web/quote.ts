@@ -22,13 +22,24 @@ export const QUOTE_LINES = 4;
 export const QUOTE_CHARS = 280;
 
 const ATTACHED = "Attached files (open them with the Read tool):";
+// Elements picked in the preview (picker.ts PICKED_HEAD): never part of a quote.
+const PICKED = "\nElements picked in the preview (";
 const HEAD = /^\[Replying to ([^\]\n]{1,80})\]\n((?:>[^\n]*(?:\n|$))+)\n?/;
 
 /** The person's text without the quote it starts with (a reply to a reply quotes only the text, never the older quote)
  *  and without the attached files' list. */
 function ownText(text: string): string {
-  const i = text.indexOf(ATTACHED);
-  const body = i < 0 ? text : text.slice(0, i);
+  // The file list is the header and its "- path" lines; a voice message's transcript comes after it, so only the list goes.
+  let body = text;
+  const i = body.indexOf(ATTACHED);
+  if (i >= 0) {
+    const rest = body.slice(i + ATTACHED.length).split("\n");
+    let n = 1;
+    while (n < rest.length && /^- /.test(rest[n])) n++;
+    body = body.slice(0, i) + rest.slice(n).join("\n");
+  }
+  const p = body.indexOf(PICKED);
+  if (p >= 0) body = body.slice(0, p);
   return splitQuote(body).body.trim();
 }
 

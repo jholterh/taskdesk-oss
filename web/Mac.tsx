@@ -2,8 +2,9 @@
 // or "Approve for later" while the Mac is away), the person's Mac state, and ⇧D: pair the Mac, the log of what ran.
 // An agent's run_on_mac asks on a card (Run on my computer / Always run on my computer / Don't run) unless the person switched on
 // "Run on my computer without asking" here (or with "Always run on my computer" on a card).
-import { useCallback, useEffect, useState } from "react";
-import { api, type Command, type ChatEvent, type MacGuardState, type MacPage, type SiteLoginsPage, type UseMac } from "./api.ts";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { record } from "./undo.ts";
+import { api, type ChromeBridgeStatus, type Command, type ChatEvent, type MacGuardState, type MacPage, type SiteLoginsPage, type UseMac } from "./api.ts";
 import { ago } from "./md.tsx";
 import { I } from "./icons.tsx";
 import { CloseButton, Surface } from './surface.tsx';
@@ -12,6 +13,8 @@ import { clientOs, computerName } from "./device.ts";
 
 type Ev<K extends ChatEvent["kind"]> = Extract<ChatEvent, { kind: K }>;
 export const MAC_EVENT = "taskdesk:mac";
+/** App fires it when the server says the person's Chrome extension connected, disconnected, or tab claims changed. */
+export const CHROME_BRIDGE_EVENT = "taskdesk:chromebridge";
 /** App fires it when the server says the person's website-login requests or Mac key changed. */
 export const SITE_LOGINS_EVENT = "taskdesk:site-logins";
 const inElectron = navigator.userAgent.includes("Electron");
@@ -95,6 +98,158 @@ export function SiteLoginRequests({ taskId }: { taskId?: string } = {}) {
           {status(r.id)}
         </div>
       ))}
+    </div>
+  );
+}
+
+/** Your Chrome (server/chromebridge.ts): one-click install of the Taskdesk Chrome Bridge extension onto the paired
+ *  computer, live tab/claim status, remote reload, and preconfigured ZIP download for manual setup. */
+function ChromeBridgeRow({ online }: { online: boolean }) {
+  const [st, setSt] = useState<ChromeBridgeStatus | null>(null);
+  const [busy, setBusy] = useState<"install" | "reload" | "rotate" | "download" | null>(null);
+  const [steps, setSteps] = useState<{ dir: string; opened: boolean; mode: "mac" | "zip" } | null>(null);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const load = useCallback(() => {
+    api.chromeBridge().then((next) => {
+      setSt(next);
+      if (next.connected) setSteps(null);
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    load();
+    window.addEventListener(CHROME_BRIDGE_EVENT, load);
+    return () => window.removeEventListener(CHROME_BRIDGE_EVENT, load);
+  }, [load]);
+
+  const install = async () => {
+    setBusy("install");
+    setMsg(null);
+    try {
+      const r = await api.chromeBridgeInstall();
+      setSt((prev) => ({ ...(prev ?? { macOnline: online, dir: r.dir, serverUrl: "" }), ...r.status, dir: r.dir }));
+      if (r.reloaded) {
+        setMsg({ ok: true, text: "Extension updated and reloaded in Chrome." });
+      } else {
+        setSteps({ dir: r.dir, opened: r.openedChrome, mode: "mac" });
+      }
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    } finally {
+      setBusy(null);
+      load();
+    }
+  };
+
+  const download = async () => {
+    setBusy("download");
+    setMsg(null);
+    try {
+      await api.chromeBridgeDownload();
+      setSteps({ dir: "taskdesk-chrome-extension", opened: false, mode: "zip" });
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const reloadExt = async () => {
+    setBusy("reload");
+    setMsg(null);
+    try {
+      const r = await api.chromeBridgeReload();
+      setMsg({ ok: r.ok, text: r.ok ? "Reload sent to Chrome." : "Chrome extension is not connected." });
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const disconnect = async () => {
+    setBusy("rotate");
+    setMsg(null);
+    try {
+      const r = await api.chromeBridgeRotate();
+      setSt((prev) => (prev ? { ...prev, ...r.status } : null));
+      setSteps(null);
+      setMsg({ ok: true, text: "Disconnected and rotated the token. Click Connect Chrome to link again." });
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const copyPath = (text: string) => {
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    }).catch(() => {});
+  };
+
+  const connected = !!st?.connected;
+  const tabLabel = st?.tabCount != null ? `${st.tabCount} ${st.tabCount === 1 ? "tab" : "tabs"}` : "";
+  const claimLabel = st?.claims.length ? `${st.claims.length} in use` : "";
+  const badgeText = connected ? ["Connected", tabLabel, claimLabel].filter(Boolean).join(" · ") : "Not connected";
+  const tip = connected
+    ? `Agents can use your real Chrome tabs in the background through browser_mac (${st?.version || "Chrome"}${st?.extensionVersion ? `, extension v${st.extensionVersion}` : ""}). Each tab is claimed by one agent at a time.`
+    : "Lets agents see and drive your real Chrome tabs in the background through browser_mac (several agents at once, per-tab claims, never steals focus).";
+
+  const menuItems = [
+    ...(connected && online ? [{ label: "Update & reload extension", run: () => void install() }] : []),
+    ...(connected ? [{ label: "Reload extension", run: () => void reloadExt() }] : []),
+    ...(connected || online ? [{ label: "Download extension (.zip)", run: () => void download() }] : []),
+    ...(connected ? [{ label: "Disconnect Chrome", danger: true, confirm: "Click again: rotates token and disconnects", run: () => void disconnect() }] : []),
+  ];
+
+  return (
+    <div className="mrow" data-tip={tip}>
+      <div className="mrow-main">
+        <span className={`team-state ${connected ? "ok" : "wait"}`} />
+        <span className="set-label">Your Chrome</span>
+        <span className={`badge ${connected ? "ok" : ""}`}>{badgeText}</span>
+        {!connected && online && (
+          <button type="button" className="btn sm primary" disabled={!!busy} onClick={() => void install()} data-tip="Installs the preconfigured extension into ~/.taskdesk/chrome-extension on your computer and opens chrome://extensions">
+            {busy === "install" ? <span className="spin sm" /> : null} Connect Chrome
+          </button>
+        )}
+        {!connected && !online && (
+          <button type="button" className="btn sm" disabled={!!busy} onClick={() => void download()} data-tip="Download a preconfigured ZIP to load in Chrome (Developer mode › Load unpacked)">
+            {busy === "download" ? <span className="spin sm" /> : null} Download extension
+          </button>
+        )}
+        <RowMenu label="Your Chrome" items={menuItems} />
+        {busy && connected && <span className="spin sm" />}
+      </div>
+      {connected && st && st.claims.length > 0 && (
+        <div className="mrow-note muted">
+          In use: {st.claims.map((c) => `${c.label || `agent #${c.cid}`}${c.title ? ` (${c.title})` : ""}`).join(" · ")}
+        </div>
+      )}
+      {steps && !connected && (
+        <div className="mrow-note">
+          <div>
+            {steps.mode === "mac"
+              ? steps.opened
+                ? "Extension ready. In the Chrome window that opened: 1) switch on Developer mode (top right), 2) drag the chrome-extension folder from Finder onto the page (or click Load unpacked)."
+                : "Extension files written. Open chrome://extensions in Chrome, switch on Developer mode (top right), and click Load unpacked on:"
+              : "Unzip taskdesk-chrome-extension.zip, open chrome://extensions in Chrome, switch on Developer mode (top right), and click Load unpacked on that folder."}
+          </div>
+          {steps.mode === "mac" && (
+            <div className="cmd-box" style={{ marginTop: 6 }}>
+              <code>{steps.dir}</code>
+              <button type="button" className="icon-btn" onClick={() => copyPath(steps.dir)} data-tip={copied ? "Copied" : "Copy path"} aria-label="Copy extension folder path">
+                {copied ? <I.check /> : <I.copy />}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {msg && <div className={`mrow-note ${msg.ok ? "" : "bad"}`}>{msg.text}</div>}
     </div>
   );
 }
@@ -298,14 +453,24 @@ function MacGuard({ guard, online }: { guard: MacGuardState | null; online: bool
   );
 }
 
+/** ⌘K "What ran on my computer": the dialog opens with the log unfolded. */
+let logWish = false;
+export const openMacLog = () => void (logWish = true);
+
 /** ⇧D: the Mac channel. */
 export function MacDialog({ onClose }: { onClose: () => void }) {
   const mac = useMac();
   const [error, setError] = useState("");
   const [allLog, setAllLog] = useState(false);
+  // "What ran" starts folded: the log is long and only sometimes needed. W opens and closes it.
+  const [logOpen, setLogOpen] = useState(() => {
+    const w = logWish;
+    logWish = false;
+    return w;
+  });
   // Instant: a click shows its result at once (this overlay); the call and the refresh run in the background.
   // A failure drops the overlay (the old state shows again) and shows the error.
-  type Over = { auto?: boolean; pendingGone?: string; unpaired?: string };
+  type Over = { auto?: boolean; pendingGone?: string; unpaired?: string; refusedGone?: string };
   const [over, setOver] = useState<Over>({});
   useEffect(() => void refreshMac(), []);
   const act = useCallback(async (p: () => Promise<unknown>, o: Over) => {
@@ -339,6 +504,7 @@ export function MacDialog({ onClose }: { onClose: () => void }) {
   // Several Macs can be paired; an older server sends only `paired` (one row).
   const rows = real ? (real.macs ?? (real.paired ? [{ ...real.paired, primary: true, online: real.online, host: real.host, since: real.since }] : [])).filter((m) => over.unpaired !== "*" && m.id !== over.unpaired) : [];
   const waiting = real ? (real.pendingList ?? (real.pending ? [real.pending] : [])).filter((p) => p.id !== over.pendingGone) : [];
+  const refused = real ? (real.refused ?? []).filter((p) => p.id !== over.refusedGone) : [];
   const s = real && { ...real, paired: rows[0] ?? null, online: rows.some((m) => m.online) };
   // Every desktop pairs the same way: the Taskdesk app (Mac: its local service; Windows, Linux: the desktop app).
   const pairHint = clientOs() === "mac" ? "Open Taskdesk on this Mac with this server set: it asks here once." : clientOs() === "windows" || clientOs() === "linux" ? "Keep the Taskdesk desktop app open on this computer with this server set (Tailscale on): it asks here once." : "Open the Taskdesk app on your computer (Mac, Windows or Linux) with this server set: it asks here once.";
@@ -353,6 +519,7 @@ export function MacDialog({ onClose }: { onClose: () => void }) {
       if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement | null)?.closest("input, textarea")) return;
       const k = e.key.toLowerCase();
       if (k === "a") setAuto(!auto.on);
+      else if (k === "w") setLogOpen((o) => !o);
       else return;
       e.preventDefault();
     };
@@ -369,7 +536,7 @@ export function MacDialog({ onClose }: { onClose: () => void }) {
           <div className="mgroup">
             <div className="mrow set-row" data-tip="Pair it and see the log in Taskdesk on the server">
               <span className="set-label">Channel to {mac.agent.server ?? "a server"}</span>
-              <span className={`badge ${mac.agent.state === "connected" ? "ok" : ""}`}>{mac.agent.state}</span>
+              <span className={`badge ${mac.agent.state === "connected" ? "ok" : ""}`}>{mac.agent.state === "waiting-for-ok" ? "Waiting for your OK on the server" : mac.agent.state}</span>
             </div>
             {mac.agent.error && <div className="mrow mrow-note bad">{mac.agent.error}</div>}
           </div>
@@ -379,16 +546,37 @@ export function MacDialog({ onClose }: { onClose: () => void }) {
             {waiting.map((p) => (
               <div className="mac-pending" key={p.id}>
                 <span>
-                  <b>{p.name}</b> wants to connect{rows.length ? " as another computer" : " as your computer"}.
+                  <b>{p.hostName ?? p.name}</b> waits for your OK to run your tasks{rows.length ? " (as another computer)" : ""}. Allow it if it is yours.
                 </span>
-                <button type="button" className="btn sm primary" onClick={() => void act(() => api.macPairing(true, p.id), { pendingGone: p.id })}>
+                <button type="button" className="btn sm primary" data-tip="Trust this computer: agents can run commands on it" onClick={() => void act(() => api.macPairing(true, p.id), { pendingGone: p.id })}>
                   Allow
                 </button>
-                <button type="button" className="btn sm" onClick={() => void act(() => api.macPairing(false, p.id), { pendingGone: p.id })}>
+                <button type="button" className="btn sm" data-tip="Not yours: it stops asking (you can still allow it below)" onClick={() => void act(() => api.macPairing(false, p.id), { pendingGone: p.id })}>
                   Refuse
                 </button>
               </div>
             ))}
+            {refused.length > 0 && (
+              <div className="mgroup">
+                {refused.map((p) => (
+                  <div className="mrow" key={p.id}>
+                    <div className="mrow-main">
+                      <span className="team-state bad" />
+                      <span className="set-label">{p.hostName ?? p.name}</span>
+                      <span className="badge">Refused</span>
+                      <span className="mrow-actions">
+                        <button type="button" className="btn sm" data-tip="Trust it after all: it connects within a minute" onClick={() => void act(() => api.macPairing(true, p.id), { refusedGone: p.id })}>
+                          Allow
+                        </button>
+                        <button type="button" className="btn sm" data-tip="Let it ask again next time it connects" onClick={() => void act(() => api.macForgetRefused(p.id), { refusedGone: p.id })}>
+                          Forget
+                        </button>
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
             <div className="mgroup">
               {rows.length === 0 && (
                 <div className="mrow">
@@ -427,13 +615,21 @@ export function MacDialog({ onClose }: { onClose: () => void }) {
               {rows.some((m) => (m.platform ?? "mac") !== "windows") && <UseMacRow cw={cw} />}
               {rows.some((m) => m.online) && <ClosingRow cw={cw} />}
               <MacGuard guard={s.guard ?? null} online={s.online} />
+              <ChromeBridgeRow online={s.online} />
               <MacLogins />
             </div>
 
             <div className="mgroup mac-log">
-              <div className="mgroup-head">What ran</div>
-              {s.log.length === 0 && <div className="mrow muted">Nothing yet.</div>}
-              {(allLog ? s.log : s.log.slice(0, 15)).map((e, i) => (
+              <button type="button" className={`mgroup-head mac-log-head${logOpen ? " open" : ""}`} aria-expanded={logOpen} onClick={() => setLogOpen((o) => !o)} data-tip={`${logOpen ? "Hide" : "Show"} the commands that ran on your ${cw} · W`}>
+                <span className="chev">
+                  <I.chevron />
+                </span>
+                What ran{s.log.length ? ` (${s.log.length})` : ""}
+                <span className="mrow-fill" />
+                <kbd>W</kbd>
+              </button>
+              {logOpen && s.log.length === 0 && <div className="mrow muted">Nothing yet.</div>}
+              {(!logOpen ? [] : allLog ? s.log : s.log.slice(0, 15)).map((e, i) => (
                 <div className="mrow" key={e.at + ":" + i} data-tip={`${e.mac ? `${e.mac} · ` : ""}${e.taskTitle ? `${e.taskTitle} · ` : ""}approved by ${e.approvedBy} · ${Math.round(e.ms / 100) / 10} s${e.secret ? " · output not kept" : ""}`}>
                   <div className="mrow-main">
                     <span className={`team-state ${e.exitCode === 0 ? "ok" : "bad"}`} />
@@ -445,7 +641,7 @@ export function MacDialog({ onClose }: { onClose: () => void }) {
                   </div>
                 </div>
               ))}
-              {!allLog && s.log.length > 15 && (
+              {logOpen && !allLog && s.log.length > 15 && (
                 <button type="button" className="mrow team-more" onClick={() => setAllLog(true)}>
                   Show all {s.log.length}
                 </button>
@@ -508,7 +704,15 @@ function UseMacRow({ cw }: { cw: string }) {
   useEffect(() => {
     void api.settings().then((v) => setMode(v.useMac ?? "off")).catch(() => setMode("off"));
   }, []);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   const pick = useCallback((m: UseMac) => {
+    const was = modeRef.current;
+    if (was && was !== m)
+      record(`Use my computer: ${m}`, () => {
+        setMode(was);
+        return api.saveSettings({ useMac: was });
+      });
     setMode(m);
     void api.saveSettings({ useMac: m }).catch(() => {});
   }, []);

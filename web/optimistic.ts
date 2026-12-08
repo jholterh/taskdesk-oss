@@ -16,6 +16,7 @@ export const patches = {
   remind: (t: Task, until: number): TaskPatch => ({ remindAt: until, ...(t.status === "archived" ? { status: "input" } : {}) }),
   unremind: (): TaskPatch => ({ remindAt: null }),
   stop: (): TaskPatch => ({ busy: false, status: "input", pending: "stopped" }),
+  resume: (): TaskPatch => ({ status: "working", pending: null }),
   unschedule: (): TaskPatch => ({ workflow: null }),
   rename: (title: string): TaskPatch => ({ title: title.slice(0, 90) }),
   reply: (mode: "wait" | "continue"): TaskPatch =>
@@ -114,9 +115,14 @@ export function useOptimisticTasks(server: Task[]) {
   return { tasks, mutate, add };
 }
 
+/** A task the agent stopped on (the person's Stop, or an error it could not get past): Resume (X) lets it go on. */
+export const canResume = (t: Pick<Task, "busy" | "status" | "pending">): boolean =>
+  !t.busy && t.status === "input" && (t.pending === "error" || t.pending === "stopped");
+
 /** Task actions for parts of the UI below App (the chat header, the stop buttons). */
-export const TaskActions = createContext<{ stop: (t: Task) => unknown; rename: (t: Task, title: string) => unknown }>({
+export const TaskActions = createContext<{ stop: (t: Task) => unknown; resume: (t: Task) => unknown; rename: (t: Task, title: string) => unknown }>({
   stop: () => {},
+  resume: () => {},
   rename: () => {},
 });
 
@@ -133,7 +139,7 @@ const isEcho = (e: ChatEvent, l: LocalMsg) =>
   l.ev.voice ? e.kind === "user" && !!e.voice && !l.seen.has(e.id) :
   e.kind === "user" &&
   e.by === "person" &&
-  (e.text === l.ev.text || e.text.startsWith(`${l.ev.text}\n\nAttached files`)) &&
+  (e.text === l.ev.text || e.text.startsWith(`${l.ev.text}\n\nAttached files`) || e.text.startsWith(`${l.ev.text}\n\nElements picked in the preview`)) &&
   !l.seen.has(e.id);
 
 const empty = (l: LocalChat) => !l.msgs.length && !Object.keys(l.patches).length;

@@ -2,12 +2,15 @@
 // iPhone's Settings. Left the sections, right the open one. The heavy sections are the existing dialogs
 // (accounts, connectors, Your Mac, places, iPhone pairing, Taskdesk Chrome), drawn inside <Embedded> so they keep
 // their own state and calls; App passes them in `panes`. The small switches live here and call App's toggles.
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { t as tr } from "./i18n.ts";
 import { api } from "./api.ts";
 import { forgetLinkChoice, linkChoice, rememberLinkChoice, type LinkHow } from "./links.ts";
 import { canNotify } from "./notify.ts";
 import { I } from "./icons.tsx";
 import { Embedded } from "./surface.tsx";
+import { catalogEntries, findRow, markParts, searchSettings, settingsRows, type SearchCtx } from "./settingssearch.ts";
+import { InfoTip, shortNote } from "./ui.tsx";
 
 export type SettingsId =
   | "accounts"
@@ -20,12 +23,18 @@ export type SettingsId =
   | "mac"
   | "places"
   | "usage"
+  | "memory"
   | "notifications"
   | "phone"
   | "network"
   | "whatsapp"
+  | "telegram"
+  | "slack"
+  | "discord"
+  | "email"
   | "browser"
   | "reports"
+  | "care"
   | "general";
 
 /** A section in the list: its title, which group it sits in, a short state on the right, and its key if it has one. */
@@ -36,21 +45,106 @@ export function Settings({
   section,
   onSection,
   onClose,
+  ctx,
+  jump,
   children,
 }: {
   sections: SettingsSection[];
   section: SettingsId;
   onSection: (id: SettingsId) => void;
   onClose: () => void;
+  /** What this app is, for which rows the search may show. */
+  ctx: SearchCtx;
+  /** A row to show once its section is open (from ⌘K): the text to find on the page. */
+  jump?: { find: string; at: number } | null;
   children: ReactNode;
 }) {
   const navRef = useRef<HTMLElement>(null);
   const paneRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const current = sections.find((s) => s.id === section) ?? sections[0];
+  // Search (/ or ⌘F): every row of every section; the list of sections gives way to the hits while it has text.
+  const [q, setQ] = useState("");
+  const [active, setActive] = useState(0);
+  const [target, setTarget] = useState<{ find: string; at: number } | null>(null);
+  const rows = useMemo(() => settingsRows(sections, ctx, catalogEntries(ctx.mp)), [sections, ctx.server, ctx.mp, ctx.electron]); // eslint-disable-line react-hooks/exhaustive-deps
+  const hits = useMemo(() => searchSettings(q, rows), [q, rows]);
+  useEffect(() => setActive(0), [q]);
+  useEffect(() => {
+    navRef.current?.querySelector(".settings-hit.on")?.scrollIntoView({ block: "nearest" });
+  }, [active]);
+  useEffect(() => {
+    if (jump) setTarget(jump);
+  }, [jump]);
+  const open = (i: number) => {
+    const h = hits[i];
+    if (!h) return;
+    setActive(i);
+    onSection(h.section);
+    setTarget(h.isSection ? null : { find: h.find, at: Date.now() });
+    if (h.isSection) paneRef.current?.scrollTo(0, 0);
+  };
+  // Show the row: its section loads its data first, so look for it a few times, then scroll to it and light it up.
+  useEffect(() => {
+    if (!target) return;
+    let tries = 0;
+    let lit: HTMLElement | null = null;
+    let off: number | undefined;
+    const look = window.setInterval(() => {
+      const pane = paneRef.current;
+      const el = pane && findRow(pane, target.find);
+      if (el || ++tries > 30) {
+        window.clearInterval(look);
+        if (!el) return;
+        el.scrollIntoView({ block: "center", behavior: tries > 1 ? "smooth" : "auto" });
+        el.classList.remove("set-hit");
+        void el.offsetWidth; // restart the glow when the same row is picked again
+        el.classList.add("set-hit");
+        lit = el;
+        off = window.setTimeout(() => el.classList.remove("set-hit"), 2200);
+      }
+    }, 100);
+    return () => {
+      window.clearInterval(look);
+      window.clearTimeout(off);
+      lit?.classList.remove("set-hit");
+    };
+  }, [target, current.id]);
+  const qRef = useRef(q);
+  qRef.current = q;
+  // ⌘F always; / when the open page has no search of its own (Connectors and Passwords use / for theirs). A layout
+  // effect, so this listener comes before the embedded pages' own (theirs are plain effects): Esc in the box with text
+  // empties it instead of closing the page (Your computer, Phone app and Connectors catch Esc first otherwise).
+  useLayoutEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && document.activeElement === searchRef.current && qRef.current) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setQ("");
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        searchRef.current?.focus();
+        searchRef.current?.select();
+        return;
+      }
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = document.activeElement as HTMLElement | null;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable)) return;
+      window.setTimeout(() => {
+        if (e.defaultPrevented || document.activeElement !== el) return;
+        searchRef.current?.focus();
+      });
+    };
+    window.addEventListener("keydown", on, true);
+    return () => window.removeEventListener("keydown", on, true);
+  }, []);
   // ↑ / ↓ move between sections while the list has the focus; Esc closes (App, and the dialogs' own Esc).
   useEffect(() => {
     const on = (e: KeyboardEvent) => {
-      if (!navRef.current?.contains(document.activeElement)) return;
+      if (q.trim() || !navRef.current?.contains(document.activeElement) || document.activeElement === searchRef.current) return;
       if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
       e.preventDefault();
       const i = sections.findIndex((s) => s.id === current.id);
@@ -60,10 +154,29 @@ export function Settings({
     };
     window.addEventListener("keydown", on);
     return () => window.removeEventListener("keydown", on);
-  }, [sections, current.id, onSection]);
+  }, [sections, current.id, onSection, q]);
   useEffect(() => {
     paneRef.current?.scrollTo(0, 0);
   }, [current.id]);
+  const searchKey = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    // Esc with text: the window listener above empties the box; an empty box lets Esc close Settings
+    if (e.key === "Escape") return;
+    if (!q.trim()) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        navRef.current?.querySelector<HTMLButtonElement>(`[data-id="${current.id}"]`)?.focus();
+      }
+      return;
+    }
+    const down = e.key === "ArrowDown" || (e.ctrlKey && e.key === "n");
+    const up = e.key === "ArrowUp" || (e.ctrlKey && e.key === "p");
+    if (down) setActive((i) => Math.min(hits.length - 1, i + 1));
+    else if (up) setActive((i) => Math.max(0, i - 1));
+    else if (e.key === "Enter") open(active);
+    else return;
+    e.preventDefault();
+    e.stopPropagation();
+  };
   useEffect(() => {
     navRef.current?.querySelector<HTMLButtonElement>(`[data-id="${current.id}"]`)?.focus({ preventScroll: true });
     // only when Settings opens
@@ -79,17 +192,73 @@ export function Settings({
   return (
     <div className="settings" role="dialog" aria-label="Settings">
       <div className="settings-top">
-        <button type="button" className="page-back" onClick={onClose} data-tip="Back · esc">
+        <button type="button" className="page-back" onClick={onClose} data-tip={`${tr("Back")} · esc`}>
           <I.back />
-          <span>Back</span>
+          <span>{tr("Back")}</span>
         </button>
-        <h1>Settings</h1>
+        <h1>{tr("Settings")}</h1>
       </div>
       <div className="settings-body">
         <nav className="settings-nav" ref={navRef} aria-label="Sections">
-          {groups.map((g) => (
+          <label className={`settings-search ${q ? "on" : ""}`} data-tip="Search all settings · / or ⌘F">
+            <I.search />
+            <input
+              ref={searchRef}
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              onKeyDown={searchKey}
+              placeholder={tr("Search settings")}
+              spellCheck={false}
+              aria-label="Search settings"
+              role="combobox"
+              aria-expanded={!!q.trim()}
+              aria-controls="settings-hits"
+              aria-activedescendant={hits[active] ? `settings-hit-${active}` : undefined}
+            />
+            {q ? (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="Clear search"
+                data-tip="Clear · esc"
+                onClick={(e) => {
+                  e.preventDefault();
+                  setQ("");
+                  searchRef.current?.focus();
+                }}
+              >
+                <I.close />
+              </button>
+            ) : (
+              <kbd>/</kbd>
+            )}
+          </label>
+          {q.trim() ? (
+            <div className="settings-hits" id="settings-hits" role="listbox" aria-label="Settings found">
+              {hits.length === 0 && <div className="settings-none">Nothing found for “{q.trim()}”.</div>}
+              {hits.map((h, i) => (
+                <button
+                  type="button"
+                  key={h.key}
+                  id={`settings-hit-${i}`}
+                  role="option"
+                  aria-selected={i === active}
+                  className={`settings-hit ${i === active ? "on" : ""} ${h.section === current.id && (h.isSection || i === active) ? "here" : ""}`}
+                  onMouseMove={() => setActive(i)}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => open(i)}
+                >
+                  <span className="settings-hit-label">
+                    {markParts(h.label, q).map(([t, m], j) => (m ? <mark key={j}>{t}</mark> : <span key={j}>{t}</span>))}
+                  </span>
+                  <span className="settings-hit-where">{h.isSection ? "Section" : [h.sectionLabel, h.group].filter((x) => x && x !== h.label).join(" › ")}</span>
+                </button>
+              ))}
+            </div>
+          ) : (
+          groups.map((g) => (
             <div className="settings-group" key={g.name}>
-              <div className="settings-group-name">{g.name}</div>
+              <div className="settings-group-name">{tr(g.name)}</div>
               {g.items.map((s) => (
                 <button
                   type="button"
@@ -99,13 +268,14 @@ export function Settings({
                   aria-current={s.id === current.id ? "page" : undefined}
                   onClick={() => onSection(s.id)}
                 >
-                  <span className="settings-item-label">{s.label}</span>
-                  {s.state && <span className={`settings-item-state ${s.warn ? "warn" : ""}`}>{s.state}</span>}
+                  <span className="settings-item-label">{tr(s.label)}</span>
+                  {s.state && <span className={`settings-item-state ${s.warn ? "warn" : ""}`}>{tr(s.state)}</span>}
                   {s.keys && !s.state && <span className="settings-item-keys">{s.keys}</span>}
                 </button>
               ))}
             </div>
-          ))}
+          ))
+          )}
         </nav>
         <div className="settings-pane" ref={paneRef}>
           <div className="settings-pane-inner" key={current.id}>
@@ -119,16 +289,23 @@ export function Settings({
 
 /** A block of rows in one quiet box (the Models page's look): an optional head inside the box, an optional short
  *  note at its foot. `tip`: what the block is for, on hover of the head (no paragraphs on the page). */
-export function SetGroup({ title, tip, note, children }: { title?: ReactNode; tip?: string; note?: ReactNode; children: ReactNode }) {
+export function SetGroup({ title, tip, note, actions, children }: { title?: ReactNode; tip?: string; note?: ReactNode; actions?: ReactNode; children: ReactNode }) {
   return (
     <div className="mgroup set-group">
       {title && (
         <div className="mgroup-head" data-tip={tip}>
-          {title}
+          <span className="mgroup-text">
+            <span className="mgroup-title">
+              {typeof title === "string" ? tr(title) : title}
+              {note && !shortNote(note) && <InfoTip>{note}</InfoTip>}
+            </span>
+            {note && shortNote(note) && <span className="mgroup-sub">{note}</span>}
+          </span>
+          {actions && <span className="mgroup-actions">{actions}</span>}
         </div>
       )}
       {children}
-      {note && <p className="mgroup-note">{note}</p>}
+      {note && !title && <p className="mgroup-note">{note}</p>}
     </div>
   );
 }
@@ -138,7 +315,7 @@ export function SetSwitch({ label, on, onChange, keys, disabled, tip }: { label:
   return (
     <label className={`mrow set-row ${disabled ? "off" : ""}`} data-tip={tip ? `${tip}${keys ? ` · ${keys}` : ""}` : undefined}>
       <span className="set-label">
-        {label}
+        {tr(label)}
         {keys && <kbd>{keys}</kbd>}
       </span>
       <input type="checkbox" role="switch" className="switch" checked={on} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
@@ -147,20 +324,33 @@ export function SetSwitch({ label, on, onChange, keys, disabled, tip }: { label:
 }
 
 /** A row with a value or a button on the right. */
-export function SetRow({ label, tip, children }: { label: ReactNode; tip?: string; children?: ReactNode }) {
+export function SetRow({ label, sub, tip, children }: { label: ReactNode; sub?: ReactNode; tip?: string; children?: ReactNode }) {
   return (
     <div className="mrow set-row" data-tip={tip}>
-      <span className="set-label">{label}</span>
+      {sub ? (
+        <span className="set-label set-label-2">
+          <span>{typeof label === "string" ? tr(label) : label}</span>
+          <span className="set-sub">{sub}</span>
+        </span>
+      ) : (
+        <span className="set-label">{typeof label === "string" ? tr(label) : label}</span>
+      )}
       <span className="set-value">{children}</span>
     </div>
   );
 }
 
 /** A section's head: its title, and the page's actions on the right (the one primary action last). */
-export function SetTitle({ title, children }: { title: string; children?: ReactNode }) {
+export function SetTitle({ title, sub, info, children }: { title: string; sub?: ReactNode; info?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="mpage-head">
-      <h2>{title}</h2>
+    <div className={`mpage-head ${sub ? "with-sub" : ""}`}>
+      <span className="mpage-text">
+        <h2>
+          {tr(title)}
+          {info && <InfoTip>{info}</InfoTip>}
+        </h2>
+        {sub && <p className="mpage-sub">{sub}</p>}
+      </span>
       <span className="mrow-fill" />
       {children}
     </div>

@@ -17,7 +17,7 @@ export const FORMATS: { id: ImportFormat; label: string; how: string }[] = [
   { id: 'firefox-csv', label: 'Firefox (.csv)', how: 'Firefox › Passwords (about:logins) › the ⋯ menu › Export passwords.' },
   { id: 'apple-csv', label: 'Apple Passwords or Safari (.csv)', how: 'Passwords app (or Safari › Settings › Passwords) › File › Export All Passwords.' },
   { id: 'lastpass-csv', label: 'LastPass (.csv)', how: 'LastPass vault › Advanced options › Export, then save the CSV.' },
-  { id: 'dashlane-csv', label: 'Dashlane (.csv)', how: 'Dashlane › Settings › Export data › CSV, then use credentials.csv from the zip.' },
+  { id: 'dashlane-csv', label: 'Dashlane (.csv)', how: 'Dashlane › Settings › Export data › CSV. Pick the zip as it is (or credentials.csv from it).' },
   { id: 'keepass-xml', label: 'KeePass (.xml)', how: 'KeePass › File › Export › KeePass XML (2.x), or KeePassXC › Database › Export › XML.' },
   { id: 'keepassxc-csv', label: 'KeePassXC (.csv)', how: 'KeePassXC › Database › Export › CSV File.' },
   { id: 'protonpass-csv', label: 'Proton Pass (.csv)', how: 'Proton Pass › Settings › Export, format CSV.' },
@@ -214,10 +214,12 @@ type Raw = {
 const str = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '');
 const clean = (v: unknown): string | undefined => { const s = str(v).trim(); return s || undefined; };
 
-/** A URL as given when it is http(s) or a bare host (maybe with a path); other schemes (androidapp://, …) are dropped. */
+/** A URL as given when it is http(s) or a bare host (maybe with a path), or an Android app (`androidapp://<package>`,
+ *  the phone app fills that app with it); other schemes are dropped. */
 function okUrl(u: string): string | undefined {
   const s = u.trim();
   if (!s || /\s/.test(s)) return undefined;
+  if (/^androidapp:\/\//i.test(s)) return /^androidapp:\/\/[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+\/?$/.test(s) ? s.replace(/^androidapp/i, 'androidapp').replace(/\/$/, '') : undefined;
   if (/^https?:\/\//i.test(s)) return s;
   if (/^[a-z][a-z0-9+.-]*:/i.test(s) && !/^[^/:]+:\d+(\/|$)/.test(s)) return undefined; // another scheme (host:port stays)
   return /^(localhost|[^/.:]+(\.[^/.:]+)+|\d{1,3}(\.\d{1,3}){3})(:\d+)?(\/.*)?$/i.test(s) ? s : undefined;
@@ -276,7 +278,8 @@ function finish(r: Raw): ImportedItem | null {
   const card = r.kind === 'card' && r.card ? finishCard(r.card) : undefined;
   if (!password && !username && !totp && !notes && !card) return null;
   const kind: ImportedItem['kind'] = card ? 'card' : !password && !username && !totp ? 'note' : 'login';
-  const title = clean(r.title) ?? (urls[0] && hostOf(urls[0])) ?? username ?? 'Untitled';
+  const web = urls.find((u) => !/^androidapp:/i.test(u));
+  const title = clean(r.title) ?? (web && hostOf(web)) ?? username ?? 'Untitled';
   const item: ImportedItem = { kind, title, urls };
   if (username) item.username = username;
   if (password) item.password = password;
@@ -669,6 +672,12 @@ function countEntries(g: XNode): number {
 
 const extOf = (fileName: string) => (/\.([a-z0-9]+)$/i.exec(fileName)?.[1] ?? '').toLowerCase();
 
+/** The logins inside a Dashlane CSV export zip ("credentials.csv"; its other files hold no logins). */
+function dashlaneCsvIn(files: Map<string, Buffer>): Buffer | undefined {
+  for (const [name, body] of files) if (/(^|\/)credentials\.csv$/i.test(name)) return body;
+  return undefined;
+}
+
 /** The JSON inside a Proton Pass zip ("Proton Pass/data.json"). */
 function protonJsonIn(files: Map<string, Buffer>): Buffer | undefined {
   for (const [name, body] of files) if (/(^|\/)data\.json$/i.test(name)) return body;
@@ -692,6 +701,7 @@ export function detectFormat(fileName: string, data: Buffer): ImportFormat | nul
     let files: Map<string, Buffer>;
     try { files = readZip(data); } catch { return null; }
     if (files.has('export.data')) return 'onepassword-1pux';
+    if (dashlaneCsvIn(files)) return 'dashlane-csv';
     const proton = protonJsonIn(files);
     if (proton) { try { return jsonFormatOf(JSON.parse(text(proton))) === 'protonpass-json' ? 'protonpass-json' : null; } catch { return null; } }
     return null;
@@ -734,6 +744,15 @@ export function parseImport(fileName: string, data: Buffer, format?: ImportForma
     }
     case 'keepass-xml':
       parseKeepassXml(data, out);
+      break;
+    case 'dashlane-csv':
+      if (isZip(data)) {
+        const inner = dashlaneCsvIn(readZip(data));
+        if (!inner) throw new Error('This Dashlane zip has no credentials.csv inside.');
+        parseCsvFormat(f, inner, out);
+        break;
+      }
+      parseCsvFormat(f, data, out);
       break;
     default:
       if (isZip(data)) throw new Error(`This is a ZIP archive, not a ${labelOf(f)} file.`);

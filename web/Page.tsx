@@ -2,12 +2,14 @@
 // takes the chat's place, the sidebar stays. A back link on top, the title, and the content in one card. Esc and Back go back; the page's
 // own component handles Esc (it may close something inside first) and calls onBack.
 import type { ReactNode } from "react";
+import { t as tr } from "./i18n.ts";
 import { I } from "./icons.tsx";
 
 export function Page({
   title,
   lede,
   onBack,
+  back = true,
   label,
   className = "",
   children,
@@ -15,6 +17,9 @@ export function Page({
   title: ReactNode;
   lede?: ReactNode;
   onBack: () => void;
+  /** The Back button on top: only for settings-like pages (a Bot's settings, Hire a Bot). Lists like Later,
+   *  Workflows and To-dos are places of their own, reached from the sidebar: no Back button (Esc still goes back). */
+  back?: boolean;
   /** For screen readers when the title is not plain text. */
   label?: string;
   className?: string;
@@ -23,10 +28,12 @@ export function Page({
   return (
     <section className={`page ${className}`} aria-label={label ?? (typeof title === "string" ? title : undefined)}>
       <header className="page-top">
-        <button type="button" className="page-back" onClick={onBack} data-tip="Back · esc">
-          <I.back />
-          <span>Back</span>
-        </button>
+        {back && (
+          <button type="button" className="page-back" onClick={onBack} data-tip={`${tr("Back")} · esc`}>
+            <I.back />
+            <span>{tr("Back")}</span>
+          </button>
+        )}
       </header>
       <div className="page-scroll">
         <div className="page-col">

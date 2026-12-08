@@ -25,7 +25,7 @@ import { isMultiplayer } from './people.ts';
 import { readLive, updateLive } from './accounts.ts';
 import { ReadBuffer, serializeMessage } from '@modelcontextprotocol/sdk/shared/stdio.js';
 import { spawnOnMac, type MacProc } from './macchannel.ts';
-import { realPointerUse, realPointerRefusal } from './macpointer.ts';
+import { realPointerUse, realPointerRefusal, withPanelNote, PANEL_NOTE } from './macpointer.ts';
 import { userName } from './settings.ts';
 
 const DATA_DIR = process.env.TASKDESK_DATA ?? path.join(os.homedir(), '.taskdesk');
@@ -34,7 +34,7 @@ const CACHE_TTL = 24 * 3600_000;
 const IDLE_MS = 15 * 60_000;
 const CALL_TIMEOUT = 30 * 60_000;
 
-type Cfg = McpServerConfig & { person?: string | null; command?: string; args?: string[]; env?: Record<string, string>; url?: string; headers?: Record<string, string>; headersHelper?: string; type?: string };
+type Cfg = McpServerConfig & { person?: string | null; command?: string; args?: string[]; env?: Record<string, string>; url?: string; headers?: Record<string, string>; headersHelper?: string; type?: string; /** type 'mac': the computer's platform when it is not a Mac (cua_pc). */ computer?: string };
 type Cached = { at: number; init?: { capabilities: unknown; serverInfo: unknown; instructions?: string }; lists: Record<string, unknown> };
 
 let cache: Record<string, Cached> | null = null;
@@ -146,8 +146,9 @@ function keychainAuth(name: string, url: string): OAuthClientProvider {
 }
 
 /**
- * A stdio MCP server that runs on the person's Mac (cua_mac: Cua Driver), its stdin and stdout over the Mac channel.
- * The Mac starts it through the login shell, so the Mac's PATH finds it.
+ * A stdio MCP server that runs on the person's computer (Cua Driver: cua_mac on a Mac, cua_pc on a Windows PC or a Linux
+ * desktop), its stdin and stdout over the computer channel. A Mac or a Linux desktop starts it through the login shell,
+ * so its PATH finds it; the Windows desktop app by the installed driver's full path (electron/computeragent.cjs).
  */
 export class MacStdioTransport implements Transport {
   onclose?: () => void;
@@ -160,7 +161,7 @@ export class MacStdioTransport implements Transport {
     this.o = o;
   }
   async start() {
-    const p = spawnOnMac(this.o.person, { argv: this.o.argv, cwd: '~', taskId: 'mcp', label: this.o.label });
+    const p = spawnOnMac(this.o.person, { argv: this.o.argv, cwd: '~', taskId: 'mcp', label: this.o.label, kind: 'tool' });
     this.proc = p;
     p.stdout.on('data', (d: Buffer) => {
       this.buf.append(d);
@@ -185,7 +186,7 @@ export class MacStdioTransport implements Transport {
   }
   async send(m: JSONRPCMessage) {
     const p = this.proc;
-    if (!p) throw new Error('The Mac is not connected.');
+    if (!p) throw new Error('The computer is not connected.');
     await new Promise<void>((resolve) => p.stdin.write(serializeMessage(m), () => resolve()));
   }
   async close() {
@@ -240,7 +241,7 @@ function closeUp(key: string) {
 }
 
 /** The shared connection to a connector, started when first needed. */
-function upstream(key: string, name: string, cfg: Cfg, cwd: string): Promise<Client> {
+function upstream(key: string, cacheKey: string, name: string, cfg: Cfg, cwd: string): Promise<Client> {
   let u = ups.get(key);
   if (!u) {
     const client = (async () => {
@@ -258,7 +259,7 @@ function upstream(key: string, name: string, cfg: Cfg, cwd: string): Promise<Cli
           ups.delete(key);
         }
       };
-      const entry = (loadCache()[key] ??= { at: Date.now(), lists: {} });
+      const entry = (loadCache()[cacheKey] ??= { at: Date.now(), lists: {} });
       entry.init = { capabilities: c.getServerCapabilities() ?? {}, serverInfo: c.getServerVersion() ?? { name, version: '0' }, instructions: c.getInstructions() };
       entry.at = Date.now();
       saveCache();
@@ -279,23 +280,28 @@ function upstream(key: string, name: string, cfg: Cfg, cwd: string): Promise<Cli
   return u.client;
 }
 
+/** A connector that runs on the person's Mac (not on a Windows PC or a Linux desktop): macOS-only notes apply. */
+const macOs = (cfg: Cfg) => (cfg.type as string | undefined) === 'mac' && (!cfg.computer || cfg.computer === 'mac');
+
 type Req = { jsonrpc: '2.0'; id: string | number; method: string; params?: Record<string, unknown> };
 
-async function answer(key: string, name: string, cfg: Cfg, cwd: string, m: Req): Promise<{ result?: unknown; error?: { code: number; message: string; data?: unknown } }> {
+async function answer(key: string, cacheKey: string, name: string, cfg: Cfg, cwd: string, m: Req): Promise<{ result?: unknown; error?: { code: number; message: string; data?: unknown } }> {
   const fresh = (c: Cached | undefined) => !!c && Date.now() - c.at < CACHE_TTL;
-  const cached = loadCache()[key];
+  const cached = loadCache()[cacheKey];
   if (m.method === 'ping') return { result: {} };
   if (m.method === 'initialize') {
-    if (!fresh(cached) || !cached?.init) await upstream(key, name, cfg, cwd);
-    const init = loadCache()[key]!.init!;
+    if (!fresh(cached) || !cached?.init) await upstream(key, cacheKey, name, cfg, cwd);
+    let init = loadCache()[cacheKey]!.init!;
+    // Cua Driver on the person's Mac: how to get through Open/Save panels in the background (macpointer.ts; macOS only).
+    if (macOs(cfg)) init = { ...init, instructions: `${init.instructions ?? ''}\n\nTaskdesk: ${PANEL_NOTE}`.trim() };
     return { result: { protocolVersion: (m.params?.protocolVersion as string) ?? '2025-06-18', ...init, ...(init.instructions ? {} : { instructions: undefined }) } };
   }
   const isList = m.method.endsWith('/list') && !m.params?.cursor;
   if (isList && fresh(cached) && cached!.lists[m.method]) return { result: cached!.lists[m.method] };
-  const client = await upstream(key, name, cfg, cwd);
+  const client = await upstream(key, cacheKey, name, cfg, cwd);
   const result = await client.request({ method: m.method, params: m.params } as never, ResultSchema, { timeout: CALL_TIMEOUT, resetTimeoutOnProgress: true });
   if (isList) {
-    const entry = (loadCache()[key] ??= { at: Date.now(), lists: {} });
+    const entry = (loadCache()[cacheKey] ??= { at: Date.now(), lists: {} });
     entry.lists[m.method] = result;
     saveCache();
   }
@@ -335,11 +341,14 @@ const callChains = new Map<string, Promise<unknown>>();
 export type ProxyOpts = {
   /** The server browser's tabs per task: its calls run one at a time, each marked with this task while it runs. */
   tabs?: { task: string; mark: (task: string | null, tool?: string) => void };
+  /** Shared cache key for initialize / tools/list when each task uses its own upstream process (e.g. browser_mac). */
+  cacheKey?: string;
 };
 
 export function proxyServer(name: string, config: McpServerConfig, cwd = os.homedir(), opts: ProxyOpts = {}): McpSdkServerConfigWithInstance {
   const cfg = config as Cfg;
   const key = `${name}:${crypto.createHash('sha1').update(JSON.stringify(cfg) + (cfg.type && cfg.type !== 'stdio' ? '' : cwd)).digest('hex').slice(0, 12)}`;
+  const cacheKey = opts.cacheKey ?? key;
   let page: number | null = null; // this session's page
   const instance = {
     async connect(t: Transport) {
@@ -347,19 +356,20 @@ export function proxyServer(name: string, config: McpServerConfig, cwd = os.home
         if (!('method' in msg) || !('id' in msg)) return; // notifications and stray responses
         let m = msg as unknown as Req;
         const call = m.method === 'tools/call' ? (m.params as ToolCall | undefined) : undefined;
-        const paged = call?.name ? pageTools(key) : null;
+        const paged = call?.name ? pageTools(cacheKey) : null;
         if (paged && call?.name && page !== null && paged.has(call.name) && call.name !== 'close_page' && call.arguments?.pageId === undefined) {
           m = { ...m, params: { ...m.params, arguments: { ...call.arguments, pageId: page } } };
         }
-        // Cua Driver on the person's Mac stays in the background: never their real pointer or focus.
+        // Cua Driver on the person's computer (Mac, Windows PC, Linux desktop) stays in the background: never their real
+        // pointer or focus.
         const why = (cfg.type as string | undefined) === 'mac' && call?.name ? realPointerUse(call.name, call.arguments) : null;
         if (why) {
-          void t.send({ jsonrpc: '2.0', id: m.id, result: realPointerRefusal(why, userName(cfg.person ?? null)) } as JSONRPCMessage).catch(() => {});
+          void t.send({ jsonrpc: '2.0', id: m.id, result: realPointerRefusal(why, userName(cfg.person ?? null), macOs(cfg)) } as JSONRPCMessage).catch(() => {});
           return;
         }
         const tabs = opts.tabs;
         const run = (): Promise<Awaited<ReturnType<typeof answer>>> => {
-          if (!tabs || m.method !== 'tools/call') return answer(key, name, cfg, cwd, m);
+          if (!tabs || m.method !== 'tools/call') return answer(key, cacheKey, name, cfg, cwd, m);
           // One call at a time per browser, so every tab a call touches belongs to its task (chrome-devtools-mcp
           // runs its tools one at a time anyway).
           const prev = callChains.get(key) ?? Promise.resolve();
@@ -368,7 +378,7 @@ export function proxyServer(name: string, config: McpServerConfig, cwd = os.home
             .then(async () => {
               tabs.mark(tabs.task, call?.name);
               try {
-                return await answer(key, name, cfg, cwd, m);
+                return await answer(key, cacheKey, name, cfg, cwd, m);
               } finally {
                 tabs.mark(null);
               }
@@ -384,6 +394,7 @@ export function proxyServer(name: string, config: McpServerConfig, cwd = os.home
               else if (call.name === 'select_page' && typeof pid === 'number') page = pid;
               else if (call.name === 'close_page' && pid === page) page = null;
             }
+            if (macOs(cfg) && call?.name && r.result) return { ...r, result: withPanelNote(call.name, r.result) };
             return r;
           })
           .then((r) => t.send({ jsonrpc: '2.0', id: m.id, ...(r.error ? { error: r.error } : { result: r.result }) } as JSONRPCMessage))

@@ -1,0 +1,94 @@
+package dev.taskdesk.mobile
+
+import dev.taskdesk.mobile.api.ChatEvent
+
+/** A quoted earlier message: whose ("the agent's message", "my message", "Alice's message") and its first lines. */
+data class Quote(val who: String, val excerpt: String) {
+    /** The name above the quote block: "Agent", "You" or the person's name (web QuoteBlock). */
+    val label: String
+        get() = when (who) {
+            "the agent's message" -> "Agent"
+            "my message" -> "You"
+            else -> who.removeSuffix("'s message")
+        }
+}
+
+/**
+ * Reply to one earlier message, like WhatsApp's reply: web/quote.ts written again here (`ios/Taskdesk/Quote.swift` too).
+ * The quote is part of the message's text:
+ *
+ *     [Replying to the agent's message]
+ *     > first line of that message
+ *
+ *     The person's own text
+ *
+ * Every case of web/quote.cases.json runs in QuoteTest. Change them together. Pure, tested.
+ */
+object Quotes {
+    const val LINES = 4
+    const val CHARS = 280
+
+    // `\z`: the end of the text only (JavaScript's `$` without the m flag), never before a last line break.
+    private val HEAD = Regex("""^\[Replying to ([^\]\n]{1,80})\]\n((?:>[^\n]*(?:\n|\z))+)\n?""")
+    // JavaScript's \s (Unicode spaces too), spelled out: the JVM's \s is ASCII only, and Android's ICU refuses `(?U)`.
+    private const val WS = """\s\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF"""
+    private val SPACES = Regex("[$WS]+")
+    private val LAST_WORD = Regex("[$WS]+[^$WS]*\\z")
+
+    /** The person's text without the quote it starts with and without the attached files' list. */
+    private fun ownText(text: String): String {
+        return split(withoutFiles(text)).second.trim()
+    }
+
+    /** The text without the attached files' list (its header and "- path" lines); a voice message's transcript comes after it. */
+    private fun withoutFiles(text: String): String {
+        val i = text.indexOf(Attachments.MARKER)
+        if (i < 0) return text
+        val rest = text.substring(i + Attachments.MARKER.length).split("\n")
+        var n = 1
+        while (n < rest.size && rest[n].startsWith("- ")) n++
+        return text.substring(0, i) + rest.drop(n).joinToString("\n")
+    }
+
+    /** The short quote of a message's text: its first lines, without code fences, the file list or an older quote. */
+    fun excerptOf(text: String): String {
+        val lines = ownText(text).split("\n").map { it.replace(SPACES, " ").trim() }.filter { it.isNotEmpty() && !it.startsWith("```") }
+        var out = lines.take(LINES).joinToString("\n")
+        var cut = lines.size > LINES
+        if (out.length > CHARS) {
+            out = out.substring(0, CHARS).replace(LAST_WORD, "")
+            cut = true
+        }
+        return if (cut) out.trimEnd() + " …" else out
+    }
+
+    /** The message to send: the quote first, then the person's text (the file list comes after). */
+    fun withQuote(text: String, quote: Quote?): String {
+        if (quote == null || quote.excerpt.isBlank()) return text
+        val lines = quote.excerpt.split("\n").joinToString("\n") { "> $it".trimEnd() }
+        return "[Replying to ${quote.who}]\n$lines\n\n$text"
+    }
+
+    /** A message's quote and the rest of its text; the quote is null when it answers no earlier message. */
+    fun split(text: String): Pair<Quote?, String> {
+        val m = HEAD.find(text) ?: return null to text
+        val excerpt = m.groupValues[2].removeSuffix("\n").split("\n").joinToString("\n") { it.replace(Regex("^> ?"), "") }
+        return Quote(m.groupValues[1], excerpt) to text.substring(m.range.last + 1)
+    }
+
+    /** Whose message, in the words the agent reads. `me`: the person who replies. */
+    fun whoOf(kind: String, by: String?, person: String?, me: String?, nameOf: (String) -> String = { it }): String {
+        if (kind != "user") return "the agent's message"
+        if (by == "coordinator") return "the coordinator's message"
+        if (person == null || person == me) return "my message"
+        return "${nameOf(person)}'s message"
+    }
+
+    /** The newest of `events` whose excerpt is this quote's: where a tap on a quote goes. */
+    fun sourceOf(events: List<ChatEvent>, quote: Quote): ChatEvent? = events.lastOrNull { excerptOf(it.text.orEmpty()) == quote.excerpt }
+
+    /** The messages a reply can quote: the agent's and the people's (no picks, no system lines, no empty ones). */
+    fun quotable(e: ChatEvent, picks: Set<String>): Boolean =
+        e.hidden == null && (e.kind == "assistant" || (e.kind == "user" && e.by != "system" && e.by != "orchestrator" && e.id !in picks)) &&
+            excerptOf(e.text.orEmpty()).isNotEmpty()
+}

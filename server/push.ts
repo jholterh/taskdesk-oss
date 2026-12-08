@@ -12,12 +12,13 @@
 // relay, end to end encrypted with a key only the phone and this server know (pushrelay.ts, push-relay/README.md).
 // The same for the public Android app (Google Play) without the Firebase key of its project (fcm.ts).
 import { viewOf, type View, needsPerson, type PeopleTask } from '../web/view.ts';
+import { isPriority } from '../web/priority.ts';
 import fs from 'node:fs';
 import http2 from 'node:http2';
 import path from 'node:path';
 import { createPrivateKey, sign, type KeyObject } from 'node:crypto';
 import { DATA_DIR, getEvents, getTask, listTasks, onChange, type Task } from './store.ts';
-import { whatsappLive } from './whatsapp.ts';
+import { chatLive } from './channels.ts';
 import { FCM_TOKEN_RE, fcmConfig, fcmData, fcmSend, type FcmConfig } from './fcm.ts';
 import { keyOf, relayBody, relayBundle, relayFcmProject, relayRegister, relaySend, relayUnregister, relayUrl, tokenHash } from './pushrelay.ts';
 
@@ -453,13 +454,16 @@ export async function notifyTask(task: Task, before?: View): Promise<number> {
   if (!devices.length) return 0;
   const { title, body } = message(task, events);
   const card = cardOf(task, events);
+  // A priority task (web/priority.ts) gets through Focus: time-sensitive on iOS, `urgent` and `priority` on Android.
+  const prio = isPriority(task);
   let sent = 0;
   for (const d of devices) {
-    const alert: Record<string, string> = { title, body };
+    const alert: Record<string, string> = { title: prio ? `⚡ ${title}` : title, body };
     if (card?.kind === 'ask' && card.answerLabel) alert.subtitle = `Recommended: ${card.answerLabel}`;
     const payload = {
-      aps: { alert, sound: 'default', badge: badgeFor(d.person), 'thread-id': task.id, category: categoryOf(card) },
+      aps: { alert, sound: 'default', badge: badgeFor(d.person), 'thread-id': task.id, category: categoryOf(card), ...(prio ? { 'interruption-level': 'time-sensitive' } : {}) },
       taskId: task.id,
+      ...(prio ? { priority: true } : {}),
       ...(card?.kind === 'ask' ? { askId: card.askId, ...(card.answer ? { answer: card.answer } : {}) } : {}),
     };
     if (await sendTo(d, payload, task.id)) sent++;
@@ -582,8 +586,10 @@ export function startPush() {
         due.delete(t.id);
         const now = getTask(t.id);
         if (!now || viewOf(now) !== 'input') return;
-        // The WhatsApp chat (whatsapp.ts) already reached the person in WhatsApp: no second notification.
-        if (now.channel === 'whatsapp' && whatsappLive(now.owner ?? null)) return;
+        // The assistant chat (channels.ts) already reached the person in their messenger: no second notification.
+        if (now.channel === 'whatsapp' && chatLive(now.owner ?? null)) return;
+        // An Inbox conversation's session (inbox.ts): the Inbox shows its draft; no notification per session.
+        if (now.channel === 'inbox') return;
         notifyTask(now, from).catch((e) => console.error(`[push] ${(e as Error).message}`));
       }, 2000).unref(),
     );

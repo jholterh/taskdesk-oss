@@ -11,7 +11,11 @@ OUT="$ROOT/ios-shots"; DATA="$(mktemp -d)"; IP="${SHOTS_IP:-100.64.0.11}"; PORT=
 # SHOTS_ONLY=bots for the Bots section and a Bot's tiles.
 # SHOTS_ONLY=addbutton for New task / New to-do in the bars.
 # SHOTS_ONLY=workingchip for the list with Working as its own chip (the person's setting `workingChip`).
+# SHOTS_ONLY=issues for the Issues tab (on the in-app demo: the Agents and You lanes, the list, and one issue's page).
+# SHOTS_ONLY=steps for the agent's step list above the reply box (one line, then open).
 # SHOTS_ONLY=imagerefs for a sent message whose "[image #n]" labels show as chips with thumbnails.
+# SHOTS_ONLY=preview for the pages an agent opened in the preview, and elements picked in it (Previews.swift).
+# SHOTS_ONLY=quote for a reply that quotes an earlier message, and a quote above the reply box.
 mkdir -p "$OUT" "$DATA/events"
 [ "${SHOTS_ONLY:-}" = workingchip ] && echo '{"workingChip":true}' > "$DATA/settings.json"
 # The phone listener binds to a Tailscale address only: give the loopback one.
@@ -180,9 +184,19 @@ cat > "$DATA/events/demo-now1.jsonl" <<JSON
 {"id":"w1","at":$((NOW - 60000)),"kind":"user","by":"person","text":"Migrate the staging database to the new cluster."}
 {"id":"w2","at":$((NOW - 30000)),"kind":"tool","name":"Bash","summary":"Copying tables"}
 JSON
-cat > "$DATA/events/demo-now2.jsonl" <<JSON
-{"id":"v1","at":$((NOW - 60000)),"kind":"user","by":"person","text":"Fix the redirect after the login."}
-JSON
+# The agent's step list (Claude Code's TaskCreate/TaskUpdate; the phone builds it with Plan.swift): step 4 of 6.
+{
+  echo '{"id":"v1","at":'$((NOW - 60000))',"kind":"user","by":"person","text":"Fix the redirect after the login."}'
+  i=0
+  for s in "Reproduce the redirect loop|Reproducing the loop" "Find where the return URL is lost|Finding the lost URL" "Keep the return URL in the session|Keeping the return URL" "Run the tests|Running the tests" "Check it in the browser|Checking it in the browser" "Open the pull request|Opening the pull request"; do
+    i=$((i + 1))
+    echo '{"id":"vc'$i'","at":'$((NOW - 50000 + i))',"kind":"tool","name":"TaskCreate","summary":"'"${s%%|*}"'","input":"{\"subject\":\"'"${s%%|*}"'\",\"activeForm\":\"'"${s#*|}"'\"}","result":"Task #'$i' created successfully"}'
+  done
+  for n in 1 2 3; do
+    echo '{"id":"vu'$n'","at":'$((NOW - 40000 + n))',"kind":"tool","name":"TaskUpdate","summary":"{\"taskId\":\"'$n'\",\"status\":\"completed\"}","input":"{\"taskId\":\"'$n'\",\"status\":\"completed\"}"}'
+  done
+  echo '{"id":"vu4","at":'$((NOW - 30000))',"kind":"tool","name":"TaskUpdate","summary":"{\"taskId\":\"4\",\"status\":\"in_progress\"}","input":"{\"taskId\":\"4\",\"status\":\"in_progress\"}"}'
+} > "$DATA/events/demo-now2.jsonl"
 cat > "$DATA/events/demo-archived-todo.jsonl" <<JSON
 {"id":"a1","at":$((NOW - 120000)),"kind":"user","by":"person","text":"Get the invoice from the supplier."}
 {"id":"a2","at":$((NOW - 100000)),"kind":"done","summary":"Downloaded the invoice.","links":[],"todos":[{"text":"Forward the invoice to accounting","done":false}],"nextSteps":[]}
@@ -201,6 +215,51 @@ PY
 tasks_add='{"id":"demo-imgref","title":"Fix the signup layout","cwd":"'"$HOME"'/Source/taskdesk","model":"opus","status":"input","busy":false,"pending":null,"sessionId":null,"autoTurns":0,"costUsd":0,"createdAt":'$NOW',"updatedAt":'$((NOW - 9990))',"queue":[],"lastMode":"continue"}'
 python3 -c 'import json,sys; p=sys.argv[1]; t=json.load(open(p)); t.append(json.loads(sys.argv[2])); json.dump(t, open(p, "w"))' "$DATA/tasks.json" "$tasks_add"
 python3 -c 'import json,sys; d=sys.argv[1]; print(json.dumps({"id":"r1","at":int(sys.argv[2]),"kind":"user","by":"person","text":"The button in [image #1] is cut off, and on the phone [image #2] the form is too wide.\n\nAttached files (open them with the Read tool):\n- "+d+"/signup.png (image #1)\n- "+d+"/mobile.png (image #2)"}))' "$DATA/uploads/demo" $((NOW - 60000)) > "$DATA/events/demo-imgref.jsonl"
+# The preview (Previews.swift): a task with three pages the agent opened (Taskdesk's own file preview, a web page,
+# a dev server on the person's computer) and a message with two elements picked in the preview (web/picker.ts).
+PV_TOKEN=demoPreviewToken0123456
+mkdir -p "$DATA/preview-demo"
+cat > "$DATA/preview-demo/index.html" <<'HTML'
+<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pricing page v2</title>
+<style>body{font:16px -apple-system,system-ui;margin:0;background:#fafaf8;color:#1c1917}header{padding:28px 20px 8px}h1{font-size:26px;margin:0 0 6px}
+p{color:#645d57;margin:0}.plans{display:grid;gap:14px;padding:20px}.plan{background:#fff;border:1px solid #e7e4de;border-radius:14px;padding:18px}
+.plan b{font-size:28px}.plan.pro{border:2px solid #1c1917}a.btn{display:inline-block;margin-top:12px;padding:10px 18px;border-radius:10px;background:#1c1917;color:#fff;text-decoration:none}</style></head>
+<body><header><h1>Simple pricing</h1><p>Start free. Upgrade when your team grows.</p></header><div class="plans">
+<div class="plan"><div>Starter</div><b>$0</b><p>One project, community support.</p><a class="btn" href="#">Start free</a></div>
+<div class="plan pro"><div>Team</div><b>$24</b> / month<p>Unlimited projects, SSO, priority support.</p><a class="btn" href="#">Try Team</a></div>
+</div></body></html>
+HTML
+python3 -c 'import json,sys; p=sys.argv[1]; json.dump([{"token":sys.argv[2],"task":"demo-preview","root":sys.argv[3],"at":int(sys.argv[4])}], open(p,"w"))' "$DATA/previews.json" "$PV_TOKEN" "$DATA/preview-demo" "$NOW"
+tasks_add='{"id":"demo-preview","title":"Redesign the pricing page","cwd":"'"$HOME"'/Source/taskdesk","model":"opus","status":"input","busy":false,"pending":"reply","sessionId":null,"autoTurns":0,"costUsd":0,"createdAt":'$NOW',"updatedAt":'$((NOW - 9980))',"queue":[],"lastMode":"continue","previews":[{"url":"/preview/'$PV_TOKEN'/index.html","label":"Pricing page v2","at":'$((NOW - 120000))'},{"url":"https://example.com/","label":"","at":'$((NOW - 3600000))'},{"url":"http://localhost:5173/pricing","label":"Dev server","at":'$((NOW - 172800000))'}]}'
+python3 -c 'import json,sys; p=sys.argv[1]; t=json.load(open(p)); t.append(json.loads(sys.argv[2])); json.dump(t, open(p, "w"))' "$DATA/tasks.json" "$tasks_add"
+python3 - "$DATA/uploads/demo" "$NOW" "$PV_TOKEN" > "$DATA/events/demo-preview.jsonl" <<'PY'
+import json, sys
+d, now, tok = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+page = "Pricing page v2 · http://100.64.0.1:5272/preview/" + tok + "/index.html"
+block = "\n".join([
+  "Elements picked in the preview (each one's screenshot is the image named):",
+  '- [image #1]: <a class="btn"> "Try Team"', "  page: " + page, "  selector: div.plan.pro > a.btn",
+  "  react: <PlanCard> in <Pricing> · written at web/Pricing.tsx:42:9", "  path: body > div.plans > div.plan.pro > a.btn",
+  "  box: 96×40 px at 20,310 in a 390×844 viewport @3x", '  html: <a class="btn" href="#">Try Team</a>',
+  '- [image #2]: <div class="plan"> "Starter $0 One project, community support."', "  page: " + page, "  selector: div.plans > div.plan",
+  "  path: body > div.plans > div.plan", "  box: 350×160 px at 20,120 in a 390×844 viewport @3x", '  html: <div class="plan">…</div>',
+])
+text = "Make [image #1] the same width as the button in [image #2], and give the Team plan a small badge.\n\n" + block + \
+  "\n\nAttached files (open them with the Read tool):\n- " + d + "/signup.png (image #1)\n- " + d + "/mobile.png (image #2)"
+print(json.dumps({"id":"pv1","at":now - 300000,"kind":"user","by":"person","text":"Redesign the pricing page: two plans, the Team plan stands out."}))
+print(json.dumps({"id":"pv2","at":now - 200000,"kind":"assistant","text":"The new pricing page is ready. I opened it in the preview."}))
+print(json.dumps({"id":"pv3","at":now - 60000,"kind":"user","by":"person","text":text}))
+print(json.dumps({"id":"pv4","at":now - 30000,"kind":"assistant","text":"Done: both buttons are 120 px wide now, and the Team plan has a **Popular** badge."}))
+PY
+# Reply to one message (web/quote.ts): a reply that quotes the agent's message, and a quote above the reply box.
+tasks_add='{"id":"demo-quote","title":"Renew the TLS certificates","cwd":"'"$HOME"'/Source/taskdesk","model":"opus","status":"input","busy":false,"pending":"reply","sessionId":null,"autoTurns":0,"costUsd":0,"createdAt":'$NOW',"updatedAt":'$((NOW - 9980))',"queue":[],"lastMode":"continue"}'
+python3 -c 'import json,sys; p=sys.argv[1]; t=json.load(open(p)); t.append(json.loads(sys.argv[2])); json.dump(t, open(p, "w"))' "$DATA/tasks.json" "$tasks_add"
+cat > "$DATA/events/demo-quote.jsonl" <<JSON
+{"id":"q1","at":$((NOW - 300000)),"kind":"user","by":"person","text":"Renew the TLS certificates on staging and production."}
+{"id":"q2","at":$((NOW - 240000)),"kind":"assistant","text":"Staging is renewed. Production uses a different chain: the old intermediate is still on 3 hosts.\n\nShall I swap the chain on those hosts first, or renew production as it is?"}
+{"id":"q3","at":$((NOW - 120000)),"kind":"user","by":"person","text":"[Replying to the agent's message]\n> Staging is renewed. Production uses a different chain: the old intermediate is still on 3 hosts.\n> Shall I swap the chain on those hosts first, or renew production as it is?\n\nSwap the chain first, then renew."}
+{"id":"q4","at":$((NOW - 60000)),"kind":"assistant","text":"Done: the 3 hosts have the new chain and production is renewed. The monitoring shows the new fingerprint."}
+JSON
 CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 TASKDESK_MODE=server TASKDESK_BOTS=on TASKDESK_DATA="$DATA" TASKDESK_PORT=5290 TASKDESK_MOBILE_PORT=$PORT TASKDESK_MOBILE_HOST=$IP \
   TASKDESK_ACCOUNT_USAGE=off TASKDESK_BROWSER_BIN="$CHROME" node "$ROOT/server/index.ts" > "$OUT/server.log" 2>&1 &
@@ -270,6 +329,11 @@ if [ "${SHOTS_ONLY:-}" = gestures ]; then
   kill %1 2>/dev/null || true
   exit 0
 fi
+steps_shots() { # the agent's step list above the reply box: one line, then open
+  shot 49-steps-line 8 -demoOpen demo-now2 -stepsOpen 0
+  shot 50-steps-open 8 -demoOpen demo-now2 -stepsOpen 1
+}
+if [ "${SHOTS_ONLY:-}" = steps ]; then steps_shots; kill %1 2>/dev/null || true; exit 0; fi
 if [ "${SHOTS_ONLY:-}" = voice ]; then voice_shots; voice_shots2; kill %1 2>/dev/null || true; exit 0; fi
 if [ "${SHOTS_ONLY:-}" = side ]; then
   shot 26-side-chat 8 -demoOpen demo-side
@@ -287,6 +351,7 @@ cards_shots() { # the cards (docs/cards.md): dock, Up next, the list's chips and
   shot 38-up-next 8 -demoOpen demo-dock -demoUpNext 1
   shot 39-list-needs-you 8
   shot 40-list-working-now 8 -demoSection working
+  steps_shots
   shot 41-list-todos 8 -demoSection todos
   shot 48-list-workflows 8 -demoSection workflows  # a workflow whose agent works shows under Working (40), not here
   shot 42-card-in-chat 10 -demoOpen demo-tls
@@ -343,7 +408,24 @@ if [ "${SHOTS_ONLY:-}" = workingchip ]; then
   shot 52-settings-working-chip 8 -demoSettings 1 -demoBehavior 1
   kill %1 2>/dev/null || true; exit 0
 fi
+if [ "${SHOTS_ONLY:-}" = preview ]; then
+  shot 80-preview-chat 10 -demoOpen demo-preview
+  shot 81-preview-list 10 -demoOpen demo-preview -demoPreviews 1
+  shot 82-preview-page 12 -demoOpen demo-preview -demoPreviews 1 -demoPreviewPage 0
+  shot 83-preview-computer 10 -demoOpen demo-preview -demoPreviews 1 -demoPreviewPage 2
+  kill %1 2>/dev/null || true; exit 0
+fi
 if [ "${SHOTS_ONLY:-}" = imagerefs ]; then shot 40-image-refs 10 -demoOpen demo-imgref; kill %1 2>/dev/null || true; exit 0; fi
+issue_shots() { # the Issues tab (Issues.swift), on the in-app demo (Demo.swift)
+  shot 80-issues-lanes 10 -demoInApp 1 -demoTab issues -issueView lanes -issueLane agents -issueMine 0 -issueGroupFilter all
+  shot 81-issues-you 10 -demoInApp 1 -demoTab issues -issueView lanes -issueLane people -issueMine 0 -issueGroupFilter all
+  shot 82-issues-list 10 -demoInApp 1 -demoTab issues -issueView list -issueMine 0 -issueGroupFilter all
+  shot 83-issue-page 10 -demoInApp 1 -demoTab issues -issueView lanes -issueLane people -demoIssue WA-10
+}
+if [ "${SHOTS_ONLY:-}" = issues ]; then issue_shots; kill %1 2>/dev/null || true; exit 0; fi
+# SHOTS_ONLY=quote: a sent reply with its quote, and a quote above the reply box.
+quote_shots() { shot 41-reply-quote 10 -demoOpen demo-quote -demoQuote q4; }
+if [ "${SHOTS_ONLY:-}" = quote ]; then quote_shots; kill %1 2>/dev/null || true; exit 0; fi
 if [ "${SHOTS_ONLY:-}" = cards ]; then cards_shots; kill %1 2>/dev/null || true; exit 0; fi
 if [ "${SHOTS_ONLY:-}" = remind ]; then
   shot 13-remind-done 10 -demoOpen demo-remind-done
@@ -361,6 +443,7 @@ voice_shots
 voice_shots2
 shot 4b-settings 8 -demoSettings 1
 shot 4c-settings-behavior 8 -demoSettings 1 -demoBehavior 1 -linksInApp 1
+shot 4e-settings-notifications 8 -demoSettings 1 -demoNotifications 1
 shot 4d-in-app-link 14 -demoOpen demo-done -demoInAppLink https://example.com/
 # Several at once (a `multi` card, and the done card's steps): boxes ticked (the first and the third), then the app
 # sends them together itself and the server must have got one combined reply and the indices of both next steps.
@@ -400,4 +483,6 @@ const ev = JSON.parse(require("fs").readFileSync(0, "utf8"));
 if (!ev.some((e) => e.kind === "user" && e.text === "Acme Support")) { console.error("text ask: no reply", JSON.stringify(ev.filter((e) => e.kind === "user"))); process.exit(1); }
 if (!ev.find((e) => e.id === "t3")?.answered) { console.error("text ask: card not answered"); process.exit(1); }
 console.log("text ask: reply sent, card answered");'
+# Last: these switch the app to its in-app demo.
+issue_shots
 cat "$OUT/server.log"

@@ -3,61 +3,65 @@
 // - BotsBoard: All Bots, one card per Bot in the main pane (G B), with the templates when there is none yet. By company, and
 //   inside a company as a tree of teams and subteams (bot.unit), each with its count, what needs you and its spend.
 // - BotTiles: the stat tiles on top of a Bot's chat (outcome, shipped, budget, wake-ups).
-// - HireBot (⇧N): a new Bot in words (its agent drafts and sets it up), or by hand from a template or from scratch. BotSettings (⇧G on a Bot): name, face, job, budget, level, end.
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
-import { useAttachments } from "./Attach.tsx";
-import { useVoice, VoiceBar, VoiceMic, isVoiceKey } from "./Voice.tsx";
-import type { Recording } from "./voice.ts";
+// - HireBot.tsx (⇧N): Hire a Bot, from a blank Bot or a template. BotSettings (⇧G on a Bot): name, face, job, budget, level, end.
+import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { t as tr } from "./i18n.ts";
 import { api, type BotStats, type Task } from "./api.ts";
+import { quiet, record } from "./undo.ts";
 import { I } from "./icons.tsx";
+import { InfoTip, Select } from "./ui.tsx";
 import { Page } from "./Page.tsx";
 import { whenText } from "./when.ts";
 import { getMe, isMultiplayer, myId, personName } from "./team.ts";
 import { JobButtons, pausedTip } from "./jobs.tsx";
 
 export const LEVELS = ["Watch and tell", "Propose", "Merge on green", "Deploy"] as const;
-const LEVEL_HINT = [
+export const LEVEL_HINT = [
   "Looks and reports. Everything it wants to do is a card for you.",
   "Opens PRs and drafts. You merge and send.",
   "Merges its own PRs when CI is green. Deploys stay yours.",
   "Merges and deploys by itself. Messages to people stay cards.",
 ];
-const FACES = ["🤖", "🧭", "🟢", "🩺", "🌱", "📚", "🧪", "📥", "🛡️", "🚀", "🔭", "🦉", "🐝", "🧹", "📈", "🎯", "🔎", "📣", "🛟", "💚", "🗂️", "🧾", "💸", "📊", "⚖️"];
-const WAKES = ["every 3 hours", "every morning at 9:00", "weekdays at 9:00", "3 times a day (8:00, 13:00, 18:00)", "Mondays at 9:00"];
+export const FACES = ["🤖", "🧭", "🟢", "🩺", "🌱", "📚", "🧪", "📥", "🛡️", "🚀", "🔭", "🦉", "🐝", "🧹", "📈", "🎯", "🔎", "📣", "🛟", "💚", "🗂️", "🧾", "💸", "📊", "⚖️"];
+export const WAKES = ["every 3 hours", "every morning at 9:00", "weekdays at 9:00", "3 times a day (8:00, 13:00, 18:00)", "Mondays at 9:00"];
 
-export type BotTemplate = { id: string; area: string; face: string; name: string; job: string; wake: string; budget: number; level: 0 | 1 | 2 | 3 };
-/** The blueprint set: one or more Bots for every business function, grouped by `area` in Hire a Bot. */
+/** A ready-made Bot. `wake`, `level` and `budget` are its usual setup: the new Bot suggests them in its first card
+ *  (botdir.ts builderPrompt), so Hire a Bot asks nothing about them. `needs`: the connectors it works with (NEEDS). */
+export type BotTemplate = { id: string; area: string; face: string; name: string; tagline: string; job: string; wake: string; budget: number; level: 0 | 1 | 2 | 3; needs?: NeedId[]; popular?: boolean };
+/** What a template works with, and how Hire a Bot tells whether it is there: a connector whose name starts with one of
+ *  `match` (google-work, sentry, …), or for GitHub also the GitHub sign-in of the setup checklist. */
+export const NEEDS = {
+  github: { label: "GitHub", match: ["github"] },
+  sentry: { label: "Sentry", match: ["sentry"] },
+  gmail: { label: "Gmail", match: ["google", "gmail", "ms-365", "microsoft", "outlook"] },
+  crm: { label: "a CRM", match: ["hubspot", "pipedrive", "attio", "salesforce", "close"] },
+  bank: { label: "a bank or Stripe", match: ["qonto", "stripe", "bank", "wise", "revolut"] },
+} as const;
+export type NeedId = keyof typeof NEEDS;
+/** The ready-made Bots, grouped by `area` in Hire a Bot; `popular` ones also show first. */
 export const TEMPLATES: BotTemplate[] = [
   // Engineering
-  { id: "ci", area: "Engineering", face: "🟢", name: "CI Keeper", job: "Keep the trunk green: when CI fails, find the cause and open a fix PR; quarantine a flaky test with an issue; keep CI fast.", wake: WAKES[0], budget: 0, level: 2 },
-  { id: "sentry", area: "Engineering", face: "🩺", name: "Sentry Medic", job: "Watch Sentry for new and rising errors, find the root cause, and open a fix PR with a test. Tell me at once when users are hit hard.", wake: WAKES[1], budget: 0, level: 1 },
-  { id: "deps", area: "Engineering", face: "🌱", name: "Deps Gardener", job: "Keep dependencies fresh and safe: group the update PRs, fix what breaks, keep the 3-day rule, close security alerts.", wake: WAKES[4], budget: 0, level: 2 },
-  { id: "security", area: "Engineering", face: "🛡️", name: "Security Watch", job: "Keep us safe: security alerts and advisories for our stack, leaked secrets, risky auth and permission changes in new PRs, open ports and expiring certificates. Fix the small things with a PR; tell me at once about anything serious.", wake: WAKES[1], budget: 0, level: 1 },
-  { id: "docs", area: "Engineering", face: "📚", name: "Docs Writer", job: "Keep the docs true to the code: after merges update the README and docs, and fill the gaps people ask about.", wake: WAKES[1], budget: 0, level: 1 },
-  { id: "qa", area: "Engineering", face: "🧪", name: "QA Tester", job: "Use the app like a real user every morning: the main flows on staging. File clear issues with screenshots for what breaks.", wake: WAKES[2], budget: 0, level: 0 },
-  { id: "oss", area: "Engineering", face: "🧭", name: "OSS Manager", job: "Run our public open-source repo like a great full-time maintainer: every outside person answered within 24 h, the repo best in class (docs, community files, CI, security, releases), steady growth, and nothing that breaks trust.", wake: WAKES[0], budget: 0, level: 1 },
-  // Sales
-  { id: "outbound", area: "Sales", face: "📈", name: "Outbound Manager", job: "Run our outbound: find the right customers, set up and keep healthy the sending (domains, mailboxes, warm-up), write and test sequences, and book meetings. Best practice, nothing that hurts our domains or name.", wake: WAKES[3], budget: 150, level: 1 },
-  { id: "pipeline", area: "Sales", face: "🎯", name: "Pipeline Keeper", job: "Keep the sales pipeline true and moving: the CRM up to date after every call and mail, follow-ups drafted on time so no deal goes quiet, and a short brief before each sales call (who, company, what they need, what to ask).", wake: WAKES[3], budget: 0, level: 1 },
-  // Marketing
-  { id: "seo", area: "Marketing", face: "🔎", name: "SEO & Content", job: "Make us easy to find for people and AI assistants: keyword and question research, one useful article or page a week as a draft, fixes for technical SEO, and a monthly report on rankings and AI-search mentions.", wake: WAKES[4], budget: 0, level: 1 },
-  { id: "social", area: "Marketing", face: "📣", name: "Social & Launches", job: "Keep our voice out there: draft posts for what we shipped, find and draft replies to mentions and questions about us or our space, and prepare launch posts and listings for each release.", wake: WAKES[2], budget: 0, level: 0 },
-  { id: "competitors", area: "Marketing", face: "🔭", name: "Competitor Watch", job: "Watch our competitors: pricing, features, launches, hiring and reviews. A short weekly note on what changed and what it means for us; at once when something big happens.", wake: WAKES[4], budget: 0, level: 0 },
+  { id: "bugs", area: "Engineering", face: "🩺", name: "Production Bug Fixer", popular: true, needs: ["sentry", "github"], tagline: "New errors in production get a root cause and a fix PR", job: "Watch Sentry and the logs for new and rising errors. For each: find the root cause, open a fix PR with a test, and tell me at once when many users are hit.", wake: WAKES[0], budget: 0, level: 1 },
+  { id: "release", area: "Engineering", face: "🚀", name: "Release Manager", popular: true, needs: ["github"], tagline: "The trunk stays green and every release ships with notes", job: "Keep the trunk green and ship: when CI fails, find the cause and open a fix PR; quarantine flaky tests with an issue; write release notes and keep the docs true to what shipped; check every deploy is healthy.", wake: WAKES[0], budget: 0, level: 2 },
+  { id: "security", area: "Engineering", face: "🛡️", name: "Security & Updates", needs: ["github"], tagline: "Dependencies fresh, security alerts closed, nothing leaked", job: "Keep us safe and up to date: group dependency updates into PRs and fix what breaks (only versions out for 3 days), close security alerts, catch leaked secrets and risky auth changes in new PRs, and watch expiring certificates. Anything serious: tell me at once.", wake: WAKES[1], budget: 0, level: 2 },
+  { id: "qa", area: "Engineering", face: "🧪", name: "Daily App Tester", tagline: "Uses the app like a real user every morning and files what breaks", job: "Every morning, use the app like a real user: sign up, the main flows, payments, on staging or production. File clear issues with screenshots and steps for everything that breaks or feels wrong.", wake: WAKES[2], budget: 0, level: 0 },
+  { id: "oss", area: "Engineering", face: "🧭", name: "Open-Source Maintainer", needs: ["github"], tagline: "Every issue and PR on the public repo answered within a day", job: "Run our public repo like a great full-time maintainer: every outside issue and PR answered within 24 h, the repo best in class (README, docs, community files, CI, releases), steady growth in stars and contributors, and nothing that breaks trust.", wake: WAKES[0], budget: 0, level: 1 },
+  // Growth
+  { id: "growth", area: "Growth", face: "🌱", name: "Growth Hacker", popular: true, tagline: "Finds the channels that bring users, tests them, doubles down", job: "Find the channels that bring us users: run small, cheap experiments every week (directories, communities, launch sites, partnerships, SEO pages), measure what each brought, and double down on what works. A short weekly note with results and the next tests.", wake: WAKES[4], budget: 50, level: 1 },
+  { id: "outbound", area: "Growth", face: "📈", name: "Outbound Sales Manager", needs: ["gmail", "crm"], tagline: "Finds the right customers and books meetings with them", job: "Run our outbound: find the right customers, keep the sending healthy (domains, mailboxes, warm-up), write and test sequences, follow up on time, keep the CRM true, and book meetings. Nothing that hurts our domains or our name.", wake: WAKES[3], budget: 150, level: 1 },
+  { id: "seo", area: "Growth", face: "🔎", name: "SEO & AI Search Writer", tagline: "One useful page a week, so people and AI assistants find us", job: "Make us easy to find for people and AI assistants: research the questions people ask, write one useful article or page a week as a PR, fix technical SEO, and report rankings and AI-search mentions once a month.", wake: WAKES[4], budget: 0, level: 1 },
+  { id: "social", area: "Growth", face: "📣", name: "Social Media & Launches", tagline: "Posts for what we ship, replies to mentions, launch kits", job: "Keep our voice out there: draft posts for what we shipped, find mentions and questions about us or our space and draft replies, and prepare launch posts and listings for every release.", wake: WAKES[2], budget: 0, level: 0 },
+  { id: "competitors", area: "Growth", face: "🔭", name: "Competitor Watch", tagline: "A weekly note on what competitors changed and what it means", job: "Watch our competitors: pricing, features, launches, hiring and reviews. A short weekly note on what changed and what it means for us; at once when something big happens.", wake: WAKES[4], budget: 0, level: 0 },
   // Customers
-  { id: "support", area: "Customers", face: "🛟", name: "Support Desk", job: "Answer customers fast and well: triage the support inbox, draft answers for my OK (send the clear ones when allowed), turn repeated questions into help docs, and file real bugs as issues.", wake: WAKES[3], budget: 0, level: 0 },
-  { id: "health", area: "Customers", face: "💚", name: "Customer Health", job: "Keep customers successful: watch usage, failed flows and churn signals, find accounts that need help, and propose a concrete next step for each (fix, mail, call).", wake: WAKES[1], budget: 0, level: 1 },
-  // Product
-  { id: "feedback", area: "Product", face: "🗂️", name: "Feedback Synthesizer", job: "Turn what customers say into product decisions: read calls, tickets, issues and mails, group them into themes with counts and quotes, and keep a ranked list of the top problems with issues for the clear ones.", wake: WAKES[4], budget: 0, level: 1 },
+  { id: "inbound", area: "Customers", face: "📥", name: "Inbound Manager", popular: true, needs: ["gmail"], tagline: "Every support mail, lead and request answered fast", job: "Answer everything that comes in, fast and well: support mails, contact forms and new leads. Triage, draft replies for my OK (send the clear ones when allowed), put leads into the CRM, turn repeated questions into help docs, and file real bugs as issues.", wake: WAKES[3], budget: 0, level: 0 },
+  { id: "health", area: "Customers", face: "💚", name: "Product Health", tagline: "Usage, signups and churn signals in one weekly page, with next steps", job: "Know how the product is doing: one page every Monday with signups, activation, usage, revenue and churn against last week; find accounts that struggle or may leave, and propose a concrete next step for each (fix, mail, call).", wake: WAKES[4], budget: 0, level: 0 },
+  { id: "feedback", area: "Customers", face: "🗂️", name: "Customer Feedback Analyst", tagline: "What customers say, grouped into a ranked list of problems", job: "Turn what customers say into product decisions: read calls, tickets, issues and mails, group them into themes with counts and quotes, and keep a ranked list of the top problems with an issue for each clear one.", wake: WAKES[4], budget: 0, level: 1 },
   // Finance
-  { id: "bookkeeper", area: "Finance", face: "🧾", name: "Bookkeeper", job: "Keep the books clean: match receipts and invoices to bank transactions, chase the missing ones, set the categories, and prepare the month-end close for the accountant.", wake: WAKES[2], budget: 0, level: 0 },
-  { id: "spend", area: "Finance", face: "💸", name: "Spend Watch", job: "Keep costs under control: track SaaS subscriptions and cloud bills, flag price changes, unused seats and tools nobody uses, and propose what to cancel or downgrade.", wake: WAKES[4], budget: 0, level: 0 },
-  // Operations
-  { id: "inbox", area: "Operations", face: "📥", name: "Inbox Triage", job: "Sort my new mail: label it, draft replies for my OK, and list what needs a decision from me.", wake: WAKES[3], budget: 0, level: 0 },
-  { id: "metrics", area: "Operations", face: "📊", name: "Metrics Reporter", job: "One page with the numbers that matter every Monday: revenue, signups, activation, usage, churn and costs, with the change to last week and a short note on what moved and why.", wake: WAKES[4], budget: 0, level: 0 },
-  // Legal
-  { id: "compliance", area: "Legal", face: "⚖️", name: "Compliance Watch", job: "Keep us compliant: privacy (GDPR) and data processing agreements, terms and policies up to date, contract renewal and cancellation dates on time, and new rules that affect us.", wake: WAKES[4], budget: 0, level: 0 },
+  { id: "credits", area: "Finance", face: "💳", name: "Startup Credits Hunter", popular: true, needs: ["gmail"], tagline: "Finds and applies for free cloud, AI and SaaS credits", job: "Get us every startup credit and perk we qualify for: cloud, AI models, SaaS tools and accelerator deals. Find the programs, prepare and send the applications for my OK, track their status, and warn before credits expire.", wake: WAKES[4], budget: 0, level: 1 },
+  { id: "bookkeeper", area: "Finance", face: "🧾", name: "Bookkeeper", needs: ["bank", "gmail"], tagline: "Every transaction has its receipt; month-end ready for the accountant", job: "Keep the books clean: match receipts and invoices to bank transactions, chase the missing ones in the mail, set the categories, and prepare the month-end close for the accountant.", wake: WAKES[2], budget: 0, level: 0 },
+  { id: "spend", area: "Finance", face: "💸", name: "Cost Cutter", needs: ["bank"], tagline: "Finds unused tools, seats and price rises, and what to cancel", job: "Keep costs down: track SaaS subscriptions and cloud bills, flag price rises, unused seats and tools nobody uses, and propose what to cancel or downgrade with the saving for each.", wake: WAKES[4], budget: 0, level: 0 },
 ];
-const AREAS = [...new Set(TEMPLATES.map((t) => t.area))];
+export const AREAS = [...new Set(TEMPLATES.map((t) => t.area))];
 
 const money = (n: number) => `$${n < 10 && n % 1 ? n.toFixed(2) : Math.round(n)}`;
 const pct = (b: BotStats) => (b.budget > 0 ? Math.min(100, Math.round((b.spent / b.budget) * 100)) : 0);
@@ -149,7 +153,7 @@ export function BotsSide({ bots: all, selected, board, onBoard, onOpen, onHire, 
       <div className={`side-item bots-head ${board ? "sel" : ""}`}>
         <button type="button" className="bots-head-btn" onClick={onBoard} data-tip="All Bots · G B">
           <I.orchestrator />
-          <span>Bots</span>
+          <span>{tr("Bots")}</span>
           {needing > 0 ? <span className="count strong" title="Bots that need you">{needing}</span> : bots.length > 0 && <span className="count">{bots.length}</span>}
         </button>
         <button type="button" className="bots-fold" onClick={fold} aria-expanded={open} aria-label={open ? "Fold Bots" : "Show the Bots"} data-tip={open ? "Fold" : "Show the Bots"}>
@@ -281,11 +285,14 @@ export function BotsBoard({ bots: all, now, onOpen, onHire, onSettings, onAssist
         <>
           {pa && <div className="bots-list"><AssistantCard b={pa} now={now} onOpen={() => onOpen(pa.id)} onSettings={onAssistant} /></div>}
           <p className="bots-intro">
-            A Bot is a teammate with a job, not a task with an end. It wakes up on its own, does the work, keeps its own notes, and asks you only
-            when it must. Each one has a level of trust and, when its job costs money, a monthly budget for company spend. Start with one of these:
+            A teammate with a standing job. Popular ones to start with:
+            <InfoTip>
+              A Bot is a teammate with a job, not a task with an end. It wakes up on its own, does the work, keeps its own notes, and asks you only
+              when it must. Each one has a level of trust and, when its job costs money, a monthly budget for company spend.
+            </InfoTip>
           </p>
           <div className="bots-grid">
-            {TEMPLATES.map((t) => (
+            {TEMPLATES.filter((t) => t.popular).map((t) => (
               <button type="button" key={t.id} className="bot-card tpl" onClick={() => onHire(t)}>
                 <span className="bot-card-top">
                   <span className="bot-face big">{t.face}</span>
@@ -294,10 +301,11 @@ export function BotsBoard({ bots: all, now, onOpen, onHire, onSettings, onAssist
                     <span className="bot-sub">{LEVELS[t.level]} · {t.wake}{t.budget ? ` · $${t.budget}/month` : ""}</span>
                   </span>
                 </span>
-                <span className="bot-job">{t.job}</span>
+                <span className="bot-job">{t.tagline}</span>
               </button>
             ))}
           </div>
+          <button type="button" className="btn sm" onClick={() => onHire()} data-tip="Hire a Bot · ⇧N">All templates, or describe your own</button>
         </>
       ) : (
         <>
@@ -402,14 +410,20 @@ export function BotTiles({ b, now, onSettings }: { b: BotStats; now: number; onS
   );
   const wa = b.wa;
   if (b.channel === "whatsapp" && wa) {
+    // Older servers send no `via`: the chat was WhatsApp only then.
+    const via = wa.via ?? (wa.linked ? ["WhatsApp"] : []);
     const next = wa.routines.filter((r) => r.nextRunAt).sort((x, y) => x.nextRunAt! - y.nextRunAt!)[0];
     return (
       <div className="bot-tiles" data-testid="bot-tiles">
-        {tile("WhatsApp", <span className={b.stuck ? "bad" : ""}>{wa.linked ? (wa.state === "connected" ? "Connected" : wa.state) : "Not linked"}</span>, `${wa.number ?? "no number"} · this chat is also in WhatsApp`)}
+        {tile(
+          via.length ? via.join(" · ") : "Messenger",
+          <span className={b.stuck ? "bad" : ""}>{!wa.linked ? "Not linked" : via.includes("WhatsApp") && wa.state !== "connected" ? wa.state : "Connected"}</span>,
+          `${wa.number && via.includes("WhatsApp") ? `${wa.number} · ` : ""}this chat is also in ${via.length ? via.join(" and ") : "your messenger"}`,
+        )}
         {tile("Messages · this week", `${wa.fromYou + wa.fromAssistant}`, `${wa.fromYou} from you · ${wa.fromAssistant} from it${wa.lastAt ? ` · last ${ago(wa.lastAt, now)}` : ""}`)}
         {tile("Routines", `${wa.routines.length}`, next ? `next: ${next.what.slice(0, 40)} ${whenText(next.nextRunAt!, now)}` : "none scheduled")}
         {tile("Claude use · this week", money(b.aiCost), "information only")}
-        <button type="button" className="link-btn bot-tiles-gear" onClick={onSettings} aria-label="WhatsApp settings" data-tip="WhatsApp settings · ⇧H">
+        <button type="button" className="link-btn bot-tiles-gear" onClick={onSettings} aria-label="Messenger settings" data-tip={via.includes("WhatsApp") || !via.length ? "WhatsApp settings · ⇧H" : `${via[0]} settings`}>
           <I.gear />
         </button>
       </div>
@@ -556,13 +570,7 @@ function Team({ owner, team, setTeam, manager, setManager, notify, setNotify }: 
             <button type="button" role="radio" aria-checked={notify === "manager"} className={notify === "manager" ? "on" : ""} onClick={() => setNotify("manager")}>
               Ask the manager
             </button>
-            <select value={manager} onChange={(e) => setManager(e.target.value)} disabled={notify !== "manager"} aria-label="Manager">
-              {crew.map((id) => (
-                <option key={id} value={id}>
-                  {personName(id)}
-                </option>
-              ))}
-            </select>
+            <Select value={manager} onChange={setManager} disabled={notify !== "manager"} ariaLabel="Manager" options={crew.map((id) => ({ value: id, label: personName(id) }))} />
             <button type="button" role="radio" aria-checked={notify === "team"} className={notify === "team" ? "on" : ""} onClick={() => setNotify("team")}>
               Ask everyone
             </button>
@@ -635,277 +643,6 @@ const isPersonal = (c?: string) => c?.trim().toLowerCase() === "personal";
 /** The companies in use, A-Z ("Personal" not counted: it has its own group). */
 export const companiesOf = (bots: { bot: { company?: string } }[]) => [...new Set(bots.map((b) => b.bot.company?.trim()).filter((c): c is string => !!c && !isPersonal(c)))].sort((a, b) => a.localeCompare(b));
 
-export type Hire = { name: string; face: string; job: string; company: string; unit: string; cwd: string; wake: string; budget: number; level: 0 | 1 | 2 | 3 };
-
-/** Hire a Bot. By default in words: the person says what it should own, and its agent drafts name, face, job,
- *  level, budget and wake-ups itself (botdir.ts builderPrompt), like a GPT builder; templates only fill in the words.
- *  "Set it up by hand" is the form: a template (or Custom), then name, face, job, folder, wake-ups, budget and level. */
-/** What Hire a Bot's words come with, like a new task's: the attached files (`compose` lists them under the text) and a voice message. */
-export type BuildExtra = { compose: (text: string) => Promise<string>; rec?: Recording };
-
-export function HireBot({ start, companies, units, onClose, onHire, onBuild }: { start?: BotTemplate; companies: string[]; units: string[]; onClose: () => void; onHire: (h: Hire) => Promise<void>; onBuild: (want: string, start: BotTemplate | undefined, extra: BuildExtra) => Promise<void> }) {
-  const [byHand, setByHand] = useState(false);
-  if (!byHand) return <DescribeBot start={start} onClose={onClose} onBuild={onBuild} onByHand={() => setByHand(true)} />;
-  return <HireForm start={start} companies={companies} units={units} onClose={onClose} onHire={onHire} onDescribe={() => setByHand(false)} />;
-}
-
-/** Hire a Bot in words (the default): one field, the templates as starting words, and the way to the form. */
-function DescribeBot({ start, onClose, onBuild, onByHand }: { start?: BotTemplate; onClose: () => void; onBuild: (want: string, start: BotTemplate | undefined, extra: BuildExtra) => Promise<void>; onByHand: () => void }) {
-  // Files and a voice message, as in a new task: drop, paste or pick files; the mic (or ⌃⌥R) records, ↵ sends it.
-  const files = useAttachments();
-  const voice = useVoice((rec) => rec && void go(rec));
-  const voiceRef = useRef(voice);
-  voiceRef.current = voice;
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
-  // Esc while recording deletes the recording; else it closes the page.
-  useEsc(() => (voiceRef.current.recording ? voiceRef.current.cancel() : closeRef.current()));
-  useEffect(() => {
-    const on = (e: KeyboardEvent) => {
-      const v = voiceRef.current;
-      if (v.recording && e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        e.preventDefault();
-        e.stopPropagation();
-        v.toggle();
-        return;
-      }
-      if (!isVoiceKey(e) || !v.available) return;
-      e.preventDefault();
-      e.stopPropagation();
-      v.toggle();
-    };
-    window.addEventListener("keydown", on, true);
-    return () => window.removeEventListener("keydown", on, true);
-  }, []);
-  const [tpl, setTpl] = useState<BotTemplate | undefined>(start);
-  const [want, setWant] = useState(start?.job ?? "");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const pick = (t: BotTemplate) => {
-    const off = tpl?.id === t.id;
-    setTpl(off ? undefined : t);
-    setWant(off ? "" : t.job);
-    setTimeout(() => {
-      const el = document.querySelector<HTMLTextAreaElement>(".bot-ask textarea");
-      el?.focus();
-      el?.setSelectionRange(el.value.length, el.value.length);
-    }, 0);
-  };
-  const ok = (!!want.trim() || voice.recording) && !busy;
-  const go = async (rec?: Recording) => {
-    if (!rec && voice.recording) return void voice.stop().then((r) => r && go(r));
-    if (busy || (!want.trim() && !rec)) return;
-    setBusy(true);
-    setError(null);
-    try {
-      // A template whose words were rewritten is no start any more: the agent goes by the words alone.
-      await onBuild(want.trim(), tpl && want.includes(tpl.job.slice(0, 40)) ? tpl : undefined, { compose: files.settled(), ...(rec ? { rec } : {}) });
-    } catch (e) {
-      setError((e as Error).message);
-      setBusy(false);
-    }
-  };
-  return (
-    <Page title="Hire a Bot" lede="Say what it should own. Its agent picks a name, a face, when it wakes up and how much it does alone, and asks only what it can't find out. You can change all of it later." onBack={onClose} className="bot-page">
-      <div className="bot-dialog" {...files.dropProps}>
-        {files.overlay}
-        <form
-          className="bot-ask"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void go();
-          }}
-        >
-          {files.chips}
-          {files.picker}
-          <textarea
-            autoFocus
-            rows={4}
-            onPaste={files.onPaste}
-            value={want}
-            onChange={(e) => setWant(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void go();
-              }
-            }}
-            placeholder="e.g. Keep our CI green: when a build fails, find out why and open a fix PR"
-            aria-label="What should the Bot do?"
-          />
-          {/* The typed words and the files stay in view while recording: they go with the voice message. */}
-          {voice.recording && <VoiceBar voice={voice} />}
-          {error && <p className="bot-error">{error}</p>}
-          <div className="bot-actions">
-            <button type="button" className="icon-btn sm" onClick={files.pick} data-tip="Attach files (or drop or paste them)" aria-label="Attach files">
-              <I.clip />
-            </button>
-            <VoiceMic voice={voice} />
-            <button type="button" className="btn ghost" onClick={onByHand} data-tip="Name, face, job, wake-ups, budget and level yourself">
-              Set it up by hand
-            </button>
-            <span style={{ flex: 1 }} />
-            <button type="submit" className="btn primary" disabled={!ok}>
-              {busy ? "Starting…" : `Create ${tpl ? `${tpl.face} ${tpl.name}` : "Bot"}`} <kbd>↵</kbd>
-            </button>
-          </div>
-        </form>
-        <div className="bot-tpls">
-          <div className="bot-tpl-head">Or start from</div>
-          {AREAS.map((area) => (
-            <div key={area} className="bot-tpl-area">
-              <small>{area}</small>
-              <span className="bot-tpl-chips">
-                {TEMPLATES.filter((t) => t.area === area).map((t) => (
-                  <button type="button" key={t.id} className={tpl?.id === t.id ? "on" : ""} onClick={() => pick(t)} title={t.job}>
-                    <span>{t.face}</span>
-                    {t.name}
-                  </button>
-                ))}
-              </span>
-            </div>
-          ))}
-        </div>
-      </div>
-    </Page>
-  );
-}
-
-/** Hire a Bot by hand: a template (or Custom), then name, face, job, folder, wake-ups, budget and level. */
-function HireForm({ start, companies, units, onClose, onHire, onDescribe }: { start?: BotTemplate; companies: string[]; units: string[]; onClose: () => void; onHire: (h: Hire) => Promise<void>; onDescribe: () => void }) {
-  useEsc(onClose);
-  const [tpl, setTpl] = useState<string>(start?.id ?? "");
-  const [face, setFace] = useState(start?.face ?? "🤖");
-  const [name, setName] = useState(start?.name ?? "");
-  const [job, setJob] = useState(start?.job ?? "");
-  const [company, setCompany] = useState("");
-  const [unit, setUnit] = useState("");
-  const [cwd, setCwd] = useState("");
-  const [wake, setWake] = useState(start?.wake ?? WAKES[1]);
-  const [budget, setBudget] = useState(start?.budget ?? 0);
-  const [level, setLevel] = useState<0 | 1 | 2 | 3>(start?.level ?? 1);
-  const [folders, setFolders] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    api.folders().then((f) => setFolders(f.map((x) => x.path)), () => {});
-  }, []);
-  const pick = (t: BotTemplate | null) => {
-    setTpl(t?.id ?? "custom");
-    setFace(t?.face ?? "🤖");
-    setName(t?.name ?? "");
-    setJob(t?.job ?? "");
-    setWake(t?.wake ?? WAKES[1]);
-    setBudget(t?.budget ?? 0);
-    setLevel(t?.level ?? 1);
-    // The list gets shorter once a template is picked: keep the picked one in view.
-    setTimeout(() => document.querySelector(".bot-tpls .on")?.scrollIntoView({ block: "nearest" }), 0);
-  };
-  const ok = name.trim() && job.trim() && !busy;
-  const go = async () => {
-    if (!ok) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await onHire({ name: name.trim(), face, job: job.trim(), company: company.trim(), unit: unit.trim(), cwd: cwd.trim(), wake, budget, level });
-    } catch (e) {
-      setError((e as Error).message);
-      setBusy(false);
-    }
-  };
-  return (
-    <Page title="Hire a Bot" lede="A teammate with a job. It wakes up on its own and asks you only when it must." onBack={onClose} className="bot-page">
-      <div className="bot-dialog">
-        <div className={`bot-tpls${tpl ? " picked" : ""}`}>
-          {AREAS.map((area) => (
-            <div key={area} className="bot-tpl-area">
-              <small>{area}</small>
-              <span className="bot-tpl-chips">
-                {TEMPLATES.filter((t) => t.area === area).map((t) => (
-                  <button type="button" key={t.id} className={tpl === t.id ? "on" : ""} onClick={() => pick(t)} title={t.job}>
-                    <span>{t.face}</span>
-                    {t.name}
-                  </button>
-                ))}
-              </span>
-            </div>
-          ))}
-          <div className="bot-tpl-area">
-            <small>Your own</small>
-            <span className="bot-tpl-chips">
-              <button type="button" className={tpl === "custom" ? "on" : ""} onClick={() => pick(null)}>
-                <span>✨</span>
-                From scratch
-              </button>
-            </span>
-          </div>
-        </div>
-        {tpl && (
-          <form
-            className="bot-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void go();
-            }}
-          >
-            <Faces face={face} setFace={setFace} />
-            <div className="bot-form-row">
-              <label>
-                Name
-                <input autoFocus={!start} value={name} onChange={(e) => setName(e.target.value)} placeholder="CI Keeper" />
-              </label>
-              <Company value={company} set={setCompany} companies={companies} />
-              <Unit value={unit} set={setUnit} units={units} />
-            </div>
-            <label>
-              Job: the outcome it owns
-              <textarea rows={3} value={job} onChange={(e) => setJob(e.target.value)} placeholder="Keep master green: …" />
-            </label>
-            <div className="bot-form-row">
-              <label>
-                Folder
-                <input list="bot-folders" value={cwd} onChange={(e) => setCwd(e.target.value)} placeholder="Automatic" />
-                <datalist id="bot-folders">
-                  {folders.map((f) => (
-                    <option key={f} value={f} />
-                  ))}
-                </datalist>
-              </label>
-              <label>
-                Wakes up
-                <select value={wake} onChange={(e) => setWake(e.target.value)}>
-                  {WAKES.map((w) => (
-                    <option key={w}>{w}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="narrow" title="Real company spend a month (domains, mailboxes, tools). Not its Claude use. Every payment still needs your OK on the phone.">
-                Spend a month
-                <span className="bot-money">
-                  $<input type="number" min={0} step={5} value={budget} onChange={(e) => setBudget(Math.max(0, Number(e.target.value) || 0))} />
-                </span>
-              </label>
-            </div>
-            <Levels level={level} setLevel={setLevel} />
-            {error && <p className="bot-error">{error}</p>}
-            <div className="bot-actions">
-              <button type="button" className="btn ghost" onClick={onDescribe} data-tip="Say what it should do; its agent sets it up">
-                Describe it instead
-              </button>
-              <span style={{ flex: 1 }} />
-              <button type="button" className="btn ghost" onClick={onClose}>
-                Cancel <kbd>esc</kbd>
-              </button>
-              <button type="submit" className="btn primary" disabled={!ok}>
-                {busy ? "Hiring…" : `Hire ${face} ${name.trim() || "Bot"}`} <kbd>↵</kbd>
-              </button>
-            </div>
-          </form>
-        )}
-      </div>
-    </Page>
-  );
-}
 
 /** A Bot's settings: name, face, job, budget, level; End Bot keeps the task and its workflow. */
 export function BotSettings({ task, companies, units, onClose, flash }: { task: Task; companies: string[]; units: string[]; onClose: () => void; flash: (m: string) => void }) {
@@ -929,6 +666,8 @@ export function BotSettings({ task, companies, units, onClose, flash }: { task: 
     try {
       // Another owner: an offer, theirs once they take it over. Back to the owner: the offer is taken back.
       const offer = isMultiplayer() && !!owner && owner !== (task.ownerOffer?.to ?? task.owner);
+      const old = { face: bot.face, name: bot.name, job: bot.job, company: bot.company ?? "", unit: bot.unit ?? "", budget: bot.budget, level: bot.level, ...(isMultiplayer() ? { team: bot.team ?? [], manager: bot.manager ?? null, notify: bot.notify ?? "manager" } : {}) };
+      record(`Changed the Bot ${bot.name}`, () => api.setBot(task.id, old));
       await api.setBot(task.id, { face, name: name.trim(), job: job.trim(), company: company.trim(), unit: unit.trim(), budget, level, ...(isMultiplayer() ? { team, manager: manager && manager !== task.owner && team.includes(manager) ? manager : null, notify } : {}), ...(offer ? { owner } : {}) });
       flash(offer && owner !== task.owner ? `${face} ${name.trim()} is offered to ${personName(owner)}: theirs once they take it over.` : `${face} ${name.trim()} saved.`);
       onClose();
@@ -939,7 +678,9 @@ export function BotSettings({ task, companies, units, onClose, flash }: { task: 
   };
   const end = async () => {
     try {
-      await api.endBot(task.id);
+      await quiet(() => api.endBot(task.id));
+      const old = { face: bot.face, name: bot.name, job: bot.job, company: bot.company ?? "", unit: bot.unit ?? "", budget: bot.budget, level: bot.level, ...(isMultiplayer() ? { team: bot.team ?? [], manager: bot.manager ?? null, notify: bot.notify ?? "manager" } : {}) };
+      record(`Ended the Bot ${bot.name}`, () => api.setBot(task.id, old));
       flash(`${bot.name} is a normal task again. Its scheduled runs go on until you end the workflow.`);
       onClose();
     } catch (e) {

@@ -64,6 +64,8 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: dev.taskdesk.pair
             CFBundleURLSchemes: [taskdesk]
+          - CFBundleURLName: dev.taskdesk.otpauth  # verification codes: a site's QR code or link (AddCodeSheet)
+            CFBundleURLSchemes: [otpauth]
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true  # Tailscale IPs (100.64/10) are not "local" for ATS; Pairing.isTailnet limits the hosts, WireGuard encrypts
           # The Taskdesk network: plain http only to the app's own node on this device (MeshNet.swift); WireGuard encrypts.
@@ -106,6 +108,7 @@ targets:
       - TaskdeskAutoFill
       - Taskdesk/Sealing.swift
       - Taskdesk/PasswordShared.swift
+      - Taskdesk/Passkeys.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ${TASKDESK_BUNDLE_ID}.autofill
@@ -126,6 +129,10 @@ targets:
           NSExtensionAttributes:
             ASCredentialProviderExtensionCapabilities:
               ProvidesPasswords: true
+              SupportsSavePasswordCredentials: true  # iOS 26.2+: save new logins (SaveView), sealed on the phone
+              ProvidesOneTimeCodes: true  # iOS 18+: verification codes from a login's `otp` field
+              ProvidesTextToInsert: true  # iOS 18+: long-press a field › AutoFill › Passwords
+              ProvidesPasskeys: true  # iOS 17+: passkeys made and signed here (Passkeys.swift, docs/passwords.md "Passkeys")
             ASCredentialProviderExtensionShowsConfigurationUI: true
   TaskdeskUITests:
     type: bundle.ui-testing
@@ -145,6 +152,13 @@ targets:
       - TaskdeskTests
       - path: ../web/view.cases.json  # the same cases as web/view.test.ts
         buildPhase: resources
+      - path: ../web/picker.cases.json  # elements picked in the preview, the same cases as web/picker.test.ts
+        buildPhase: resources
+      - path: ../web/plan.cases.json  # the step list's cases (web/plan.test.ts)
+      - path: ../web/quote.cases.json  # reply quotes, the same cases as web/quote.test.ts
+        buildPhase: resources
+      - path: ../web/copyline.cases.json  # copy lines in markdown, the same cases as web/copyline.test.ts
+        buildPhase: resources
       - path: ../server/shown.cases.json  # signed approval texts and their lines (server/itemlogins.test.ts)
         buildPhase: resources
       - path: ../server/pushseal.cases.json  # a notification sealed by server/pushrelay.ts (server/pushrelay.test.ts)
@@ -152,6 +166,8 @@ targets:
       - path: ../server/sealed.cases.json  # boxes sealed by server/sealed.ts, one per purpose (server/sealed.test.ts)
         buildPhase: resources
       - path: ../server/pwfield.cases.json  # a vault field the phone opens (server/pwstore.test.ts)
+        buildPhase: resources
+      - path: ../server/passkey.cases.json  # a passkey and the WebAuthn vectors (server/webauthn.test.ts)
         buildPhase: resources
     dependencies:
       - target: Taskdesk

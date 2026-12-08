@@ -1,4 +1,5 @@
 // Tasks: the list, a new task, and everything done to one task (reply, cards, model, place, archive, terminals, …).
+import { promptTitle } from '../firsttitle.ts';
 import { isAuto, ROUTE_START } from '../modelroute.ts';
 import { dropStaleGrants } from '../vaultmcp.ts';
 import { cardTodoFields, getTodo } from '../todos.ts';
@@ -11,6 +12,7 @@ import type { Router } from './router.ts';
 import { expandHome, json, jsonGz, readBody, route } from './router.ts';
 import { modelFor } from './accounts.ts';
 import { folders, gitInfoAs } from './system.ts';
+import { FileError, changesOf, readPath, writePath } from '../taskfiles.ts';
 import { GATE_MIN_GAP, minGap } from '../schedgate.ts';
 import { askSmall, nextCron, stateFileOf, cancelQueued, runJobNow, sendNow, forkAt, handoverNote, laterTitle, renameForLater, rewind, rewindPreview, send, startHeld, stop, isRunning, summarize } from '../runner.ts';
 import { ownerName } from '../tools.ts';
@@ -20,6 +22,7 @@ import { defaultProvider } from '../modelready.ts';
 import { afterCardCommand, explainText, withNote } from '../asks.ts';
 import { approveCardCommand, autoBy, log as logMac, macAuto, setMacAuto, setMacNotify } from '../macchannel.ts';
 import { addEvent, copyEvents, createTask, getEvents, getTask, listTasks, tasksFor, patchEvent, updateTask, deleteTask, type ChatEvent, type Command, type CreatedBy, type Task } from '../store.ts';
+import { isEmoji, toggleReaction, reactTarget } from '../../web/reactions.ts';
 import { issueKeys, linearIssues } from '../linear.ts';
 import { openTerminal, plainTail } from '../terminal.ts';
 import { botsShown, currentPerson, getSettings, userName } from '../settings.ts';
@@ -40,6 +43,7 @@ import { botFrom, LEVELS, raisesBudget } from '../bots.ts';
 import { applyWork, sortWork } from '../worklist.ts';
 import { declineHandover, handoverOffer, takeHandover } from '../handover.ts';
 import { remindAtOf } from '../../web/when.ts';
+import { priorityFor, priorityLeft } from '../../web/priority.ts';
 import { claimVoice, joinVoice, voiceOf, voiceResult, voiceTask } from '../voice.ts';
 
 /** What a request to /api/tasks/<id>/<action> does, for authz.ts. */
@@ -124,6 +128,8 @@ async function splitReminder(ctx: Ctx, task: Task, until: number, then: NonNulla
 }
 
 function actionOf(method: string, action: string | undefined, body: Record<string, unknown>): Action | null {
+  // The folder's files and changes (side pane): they live in the owner's home, so the owner's alone, like the terminal.
+  if (action === 'files' || action === 'changes' || action === 'file') return 'terminal';
   if (method === 'GET') return action === 'events' || action === 'info' || action === 'bot' || action === 'work' ? 'read' : action === 'linear' ? 'linear' : null;
   switch (action) {
     case 'card-command':
@@ -143,14 +149,19 @@ function actionOf(method: string, action: string | undefined, body: Record<strin
       return action;
     case 'start-now': // a task that waits for room starts on this server: like resume
       return 'resume';
+    case 'retitle': // a new name for the task: what Rename may do
+      return 'rename';
     case 'rename':
     case 'delete':
     case 'command':
     case 'terminal':
     case 'open-claude':
       return action;
+    case 'priority': // how the task reaches its person (pinned, pop-up, push): like a reminder
+      return 'remind';
     case 'context': // the task's context window: like a model change
     case 'compact': // compacting the session: a message into it
+    case 'clear': // a new conversation (/clear): like a model change
       return 'model';
     case 'restore': // undo: puts back status and reminder, like unarchive
       return 'unarchive';
@@ -160,6 +171,7 @@ function actionOf(method: string, action: string | undefined, body: Record<strin
     case 'rewind-preview':
     case 'fork':
       return 'rewind';
+    case 'react': // an emoji on a message: whoever may write in the thread
     case 'cancel-queued':
     case 'send-now':
     case 'explain':
@@ -258,8 +270,7 @@ async function voicePrompt(taskId: string, typed: string, voiceId: string): Prom
   if (!t) return;
   const prompt = joinVoice(typed, r.text);
   if (!prompt) return;
-  const first = prompt.split('\n')[0] ?? '';
-  updateTask(taskId, { prompt, ...(t.title === VOICE_TITLE ? { title: first.length > 80 ? `${first.slice(0, 77)}…` : first } : {}) });
+  updateTask(taskId, { prompt, ...(t.title === VOICE_TITLE ? { title: promptTitle(prompt) } : {}) });
 }
 
 /** Folder "auto": the folder this task is about, or a new project folder (made as the owner). Falls back to the projects root. */
@@ -521,7 +532,7 @@ export function register(router: Router) {
   router.add(async (ctx, req, res, url) => {
     const { parts, method } = route(req, url);
     if (parts[1] === 'tasks' && parts.length === 2) {
-      if (method === 'GET') return json(res, 200, ctx.actor.kind === 'agent' ? listTasks() : tasksFor(ctx.person));
+      if (method === 'GET') return json(res, 200, ctx.actor.kind === 'agent' ? listTasks().filter((t) => can(ctx, t, 'read')) : tasksFor(ctx.person));
       if (method === 'POST') {
         const body = await readBody(req);
         const me = ctxPerson(ctx);
@@ -591,7 +602,7 @@ export function register(router: Router) {
         const again = asked ? getTask(asked) : undefined;
         if (again) return again.prompt === prompt && again.owner === origin(ctx).owner ? json(res, 200, again) : json(res, 409, { error: 'This task id is taken.' });
         // The WhatsApp chat (whatsapp.ts) starts its task here too: it is marked, so the agent knows where it writes.
-        const channel = body.channel === 'whatsapp' ? ({ channel: 'whatsapp', title: 'WhatsApp' } as const) : {};
+        const channel = body.channel === 'whatsapp' ? ({ channel: 'whatsapp', title: typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 60) : 'WhatsApp' } as const) : {};
         const task = createTask({ id: asked, prompt, cwd, provider, model, ...(auto ? { route: { pick: 'pending' } as const } : {}), ...(place === AUTO ? {} : { place }), ...(voice && !prompt ? { title: VOICE_TITLE } : {}), ...(fromTodo ? { title: fromTodo.todo.text.slice(0, 90) } : {}), ...channel, ...origin(ctx) });
         if (fromTodo) {
           fromTodo.link(task.id);
@@ -644,7 +655,9 @@ export function register(router: Router) {
       const task = getTask(parts[2]);
       if (!task) return json(res, 404, { error: 'No such task' });
       const action = parts[3];
-      const body = method === 'POST' ? await readBody(req) : {};
+      // A file save may be big: its larger body limit only after the owner check (others get the default limit and a 403).
+      const bigBody = action === 'file' && method === 'POST' && can(ctx, task, 'terminal');
+      const body = method === 'POST' ? await readBody(req, bigBody ? 3 * 1024 * 1024 : undefined) : {};
       const act = actionOf(method, action, body);
       // An admin has the owner's rights on every Bot's settings and routines (Bot settings, its jobs); docs/bots.md.
       const adminBot = act === 'schedule' && !!task.bot && !task.channel && isAdmin(ctx);
@@ -654,6 +667,23 @@ export function register(router: Router) {
       if (task.incognito && method !== 'GET' && ['place', 'fork', 'command', 'terminal', 'open-claude'].includes(action)) return json(res, 400, { error: action === 'place' ? INCOGNITO_ONLY_HERE : 'Not for an incognito task: it has no folder on this server.' });
       if (method === 'GET' && action === 'events') return jsonGz(req, res, 200, getEvents(task.id));
       if (method === 'GET' && action === 'info') return json(res, 200, await gitInfoAs(task.owner ? getPerson(task.owner) : undefined, task.cwd));
+      // The side pane's Files and Changes (taskfiles.ts): the task's folder on this server, read and saved as its owner.
+      if (action === 'files' || action === 'changes' || action === 'file') {
+        if (task.incognito) return json(res, 400, { error: 'Not for an incognito task: it has no folder on this server.' });
+        if (task.place && task.place !== 'mac') return json(res, 409, { error: 'This task runs on another computer: its files are there.' });
+        const owner = task.owner && isMultiplayer() ? getPerson(task.owner) : undefined;
+        // Several people: always as the owner, never with the service's own rights (a task without an owner has none).
+        if (isMultiplayer() && !owner) return json(res, 403, { error: 'This task has no owner on this server.' });
+        try {
+          if (method === 'GET' && action === 'files') return json(res, 200, await readPath(owner, task.cwd, url.searchParams.get('path') ?? ''));
+          if (method === 'GET' && action === 'changes') return json(res, 200, await changesOf(owner, task.cwd));
+          if (method === 'POST' && action === 'file') return json(res, 200, await writePath(owner, task.cwd, body.path, body.text, body.since));
+        } catch (e) {
+          if (e instanceof FileError) return json(res, e.code, { error: e.message });
+          throw e;
+        }
+        return json(res, 405, { error: 'Not allowed.' });
+      }
       if (method === 'GET' && action === 'linear') return json(res, 200, await linearIssues(issueKeys(getEvents(task.id))));
       // A Bot's settings with its folder (`dir`), for its agent (`api` GET /api/tasks/self/bot); null when it is no Bot.
       if (method === 'GET' && action === 'bot') return json(res, 200, { bot: task.bot ?? null });
@@ -670,6 +700,7 @@ export function register(router: Router) {
           if (body.voice !== undefined && !voice) return json(res, 400, { error: 'This recording is not here (record it again).' });
           if (voice) {
             if (byOf(ctx, task.id).foreign) return json(res, 400, { error: 'Only the person sends voice messages.' });
+            if (commandRefused(ctx, task, picked)) return json(res, 403, { error: commandRefused(ctx, task, picked) });
             if (!claimVoice(voice.id, task.id)) return json(res, 200, { ok: true });
             if (task.status === 'archived' || task.remindAt) updateTask(task.id, { status: task.status === 'archived' ? 'input' : task.status, remindAt: null });
             void sendAs(ctx, task.id, picked, mode, typeof body.askId === 'string' && !found0(task.id, body.askId)?.proposal ? body.askId : undefined, undefined, voice);
@@ -682,6 +713,7 @@ export function register(router: Router) {
           const card = found?.proposal ? found : undefined;
           if (card && card.options.some((o) => (o.reply ?? o.label) === picked)) {
             if (card.answered) return json(res, 409, { error: 'This card was already answered.' });
+            if (note && commandRefused(ctx, task, note)) return json(res, 403, { error: commandRefused(ctx, task, note) });
             const r = await answerProposal(ctx, task, card, picked, note, body.client);
             // A bug report's note goes into the report (answerProposal), not to the agent.
             if (note && r.status < 400 && card.proposal?.kind !== 'bug') void sendAs(ctx, task.id, note, mode);
@@ -691,6 +723,9 @@ export function register(router: Router) {
           if (task.status === 'archived' || task.remindAt) updateTask(task.id, { status: task.status === 'archived' ? 'input' : task.status, remindAt: null });
           const by = byOf(ctx, task.id);
           if (by.foreign && task.incognito) return json(res, 400, { error: 'An incognito task reads only what its person writes.' });
+          // A message that starts with a command ("/compact", a skill) runs it in the session: only who may change the
+          // task's model may do that (its owner), not a teammate who only writes in a Bot's thread.
+          if (!by.foreign && commandRefused(ctx, task, text)) return json(res, 403, { error: commandRefused(ctx, task, text) });
           if (by.foreign) {
             // Another task's agent: a note, not the person's answer. It answers none of the person's cards (their run
             // buttons and options stay) and does not count as the person's message.
@@ -839,6 +874,15 @@ export function register(router: Router) {
           }
           return json(res, 200, { ok: true });
         }
+        if (action === 'priority') {
+          // Priority on (optionally for `minutes`) or off: pinned at the top, a pop-up over other tasks, time-sensitive push.
+          const on = body.on !== false;
+          const value = on ? priorityFor(body.minutes) : null;
+          updateTask(task.id, { priority: value });
+          const left = value?.until ? ` for ${priorityLeft({ priority: value })}` : '';
+          activity(task.id, 'priority', on ? `Priority${left}: pinned at the top, its questions pop up` : 'Priority off', { by: byOf(ctx, task.id) });
+          return json(res, 200, { ok: true, priority: value });
+        }
         if (action === 'context') {
           // `full`: the model's whole 1M window for this task; `default` (or anything else): back to 400k.
           const full = body.window === 'full' || body.window === FULL_WINDOW;
@@ -847,6 +891,15 @@ export function register(router: Router) {
           const when = isRunning(task.id) ? ' from the next message' : '';
           activity(task.id, 'provider', full ? `Context window: 1M, compacts only near it${when}` : `Context window: default (${Math.round((task.channel === 'whatsapp' ? CHAT_WINDOW : (compactWindow() ?? 400_000)) / 1000)}k)${when}`, { by: byOf(ctx, task.id) });
           return json(res, 200, { ok: true, contextWindow: full ? FULL_WINDOW : null });
+        }
+        if (action === 'clear') {
+          // Claude Code's /clear: the next message starts a new session; the chat stays as it is.
+          if (task.incognito) return json(res, 400, { error: 'An incognito task keeps its session to itself.' });
+          if (isRunning(task.id)) return json(res, 409, { error: 'The agent is working: clear the conversation when it is done.' });
+          if (!task.sessionId) return json(res, 200, { ok: true, already: true });
+          updateTask(task.id, { sessionId: null, lastUuid: null, resumeAt: null, contextUsed: undefined });
+          activity(task.id, 'provider', 'Conversation cleared: the next message starts a new session', { by: byOf(ctx, task.id) });
+          return json(res, 200, { ok: true });
         }
         if (action === 'compact') {
           // Compact the session by hand (Claude Code's /compact): the agent summarizes the conversation and goes on
@@ -865,12 +918,12 @@ export function register(router: Router) {
           const want = String(body.place ?? 'mac');
           if (ctx.person !== null && want !== 'mac' && want !== MAC_PLACE) return json(res, 400, { error: LOCAL_ONLY });
           const p = listPlaces(task.owner ?? ctx.person).find((x) => x.id === want);
-          if (!p) return json(res, 400, { error: want === MAC_PLACE ? 'No Mac is paired: open Taskdesk on the Mac and allow it (⇧D).' : `No place "${want}".` });
+          if (!p) return json(res, 400, { error: want === MAC_PLACE ? 'No computer is paired: open the desktop app on your computer and allow it (⇧D).' : `No place "${want}".` });
           if ((task.place ?? 'mac') === p.id) return json(res, 200, { ok: true, place: p.id });
           // An agent moves a task to the person's Mac only when they let their Mac run without asking (their setting,
           // never the agent's); else the owner allows it on a card. Another person's move always gets the card.
-          if (p.mac && (ctx.actor.kind === 'agent' || (isMultiplayer() && (task.owner ?? null) !== ctx.person))) {
-            const own = ctx.actor.kind === 'agent' && (ctx.person ?? null) === (task.owner ?? null);
+          if (p.mac && (ctx.actor.kind === 'agent' || !!ctx.via || (isMultiplayer() && (task.owner ?? null) !== ctx.person))) {
+            const own = (ctx.actor.kind === 'agent' || !!ctx.via) && (ctx.person ?? null) === (task.owner ?? null);
             if (!own || !macAuto(task.owner ?? null).on) {
               const r = proposeMacMove(task, p.name);
               return json(res, r.ok ? 202 : 409, { asked: r.ok, text: r.text });
@@ -891,6 +944,12 @@ export function register(router: Router) {
         if (action === 'brief') {
           void summarize(task.id);
           return json(res, 200, { ok: true });
+        }
+        // Names the task again with the small model (and writes its summary again), over any title: a one-time rename.
+        if (action === 'retitle') {
+          await summarize(task.id, { force: true });
+          const t = getTask(task.id);
+          return json(res, 200, { ok: true, title: t?.title, brief: t?.brief });
         }
         if (action === 'archive') {
           stop(task.id);
@@ -1127,6 +1186,16 @@ export function register(router: Router) {
             return json(res, 409, { error: (e as Error).message });
           }
         }
+        if (action === 'react') {
+          // The person's emoji on a message (web/reactions.ts): on adds it, off takes it back.
+          const rev = getEvents(task.id).find((e) => e.id === body.eventId);
+          const emoji = String(body.emoji ?? '');
+          if (!rev || rev.hidden) return json(res, 404, { error: 'No such message.' });
+          if (!isEmoji(emoji)) return json(res, 400, { error: 'Not an emoji.' });
+          const who = actorPerson(ctx) ?? undefined;
+          patchEvent(task.id, rev.id, { reactions: toggleReaction(rev.reactions, { emoji, by: 'person', who }, body.on !== false, Date.now()) });
+          return json(res, 200, { ok: true });
+        }
         if (action === 'cancel-queued') {
           // Only who wrote the message (or the task's owner) takes it back.
           const qev = getEvents(task.id).find((e) => e.id === body.eventId);
@@ -1272,3 +1341,16 @@ export async function startGithubReport(ctx: Ctx, report: Report, from?: Task | 
 
 /** The report of a manual "Take it to GitHub" from the report dialog. */
 export const githubReportOf = (input: BuildInput) => buildReport({ ...input, include: { ...input.include, screenshot: false }, screenshot: null });
+
+/** Why a message that starts with a command ("/compact", a skill) may not go into this task's session, or ''. Claude
+ *  Code runs such a message as the command, so only who may change the task (its owner) sends one. A teammate's
+ *  message in an owned task goes in behind a "[… wrote this, not …]" line (deliver in runner.ts), so Claude Code reads
+ *  it as text: that one passes. Incognito tasks and tasks without an owner get the text as it is. */
+function commandRefused(ctx: Ctx, task: Task, text: string): string {
+  if (!isSlashCommand(text) || can(ctx, task, 'model') || (task.owner && !task.incognito)) return '';
+  return `Only ${ownerName(task)} can run ${text.trimStart().split(/\s/)[0]} in this task.`;
+}
+
+/** A message Claude Code reads as a command: "/name" first (letters, digits, - _ : .), then a space or the end.
+ *  A path ("/tmp/x is broken") is no command. */
+export const isSlashCommand = (text: string): boolean => /^\/[A-Za-z][\w:.-]*(\s|$)/.test(text.trimStart());

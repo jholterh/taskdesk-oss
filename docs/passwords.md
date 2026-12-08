@@ -41,17 +41,19 @@ site and to list items.
 
 ## Items
 
-Logins, cards and notes. A change never loses a value: the old sealed fields go into the item's history (10
-versions). A delete goes to the archive (restorable); only the person deletes for good. Data:
+Logins, cards, notes and passkeys (see "Passkeys" below). A change never loses a value: the old sealed fields go into the item's history (10
+versions; the oldest always stays, so many changes in a row never push out the original). A delete goes to the archive (restorable); only the person deletes for good. Data:
 `<data>/passwords/<person>/<vault>.json` (0600).
 
 ## Agents
 
 - `login_list` names the person's Taskdesk vaults to save new logins in.
 - `login_change` on a Taskdesk vault runs at once, without an approval: create (with `generate: true` a strong
-  password is made on the server), edit (history kept), delete (to the archive), move (only out of a free vault and
+  password is made on the server), edit (history kept; never the website or the title of a saved login, so an agent
+  cannot send a password to another site, and never an empty field), delete (to the archive), move (only out of a free vault and
   never into a less protected one). The task shows an activity row for each change.
-- Through the `api` tool an agent may add items, import a file and generate a password. It can never read a secret:
+- Through the `api` tool an agent may add items, import a file (only adds: an item already there stays as it is) and
+  generate a password. It can never read a secret:
   revealing an item is the person's own click in the app only (refused for agents and for requests from the server
   itself in multiplayer).
 
@@ -63,6 +65,13 @@ Proton Pass (JSON, zip, CSV), NordPass, Keeper, Enpass, RoboForm, and any CSV wi
 detected from the file name and content. Settings › Passwords shows what a file holds before it imports, and says
 where each app exports its passwords. Importing the same file again updates items instead of adding copies (the
 source's item id, else title + websites + username).
+
+An export file on the person's paired computer imports without a file picker: `preview` and `import` take
+`{ macPath, mac? }` instead of the file's data (`passwordPreviewFromComputer` / `passwordImportFromComputer` in
+`web/api.ts`, so an agent's `api` tool has them). Taskdesk reads the file over the computer channel (`execOnMac`,
+at most 30 MB, Mac guard rules apply; a Mac or Linux computer, never Taskdesk's own `~/.taskdesk` files) and parses it on
+the server; its content never passes through the agent's chat. An agent may do it only where the person lets the
+computer run commands without asking (as `run_on_mac` without a card).
 
 ## Copying in a connected vault
 
@@ -85,9 +94,17 @@ keep copies (`resealForPhone`); the other vaults stay readable only on the phone
 
 AutoFill (`ios/TaskdeskAutoFill`): the app saves the vaults as last seen (sealed fields only) and its Secure Enclave
 key's blob (usable only on that phone, only after Face ID) into a Keychain group it shares with the extension
-(`TASKDESK_PW_GROUP`), and after each unlock tells iOS the logins (site, username, `vault/item`) for the QuickType bar.
+(`TASKDESK_PW_GROUP`), and after each unlock tells iOS the logins (site, username, `vault/item`) for the QuickType bar. The same usernames
+go into that group too (`PwShared.users`), so the extension's list shows each login's account before Face ID (several
+accounts of one site look alike otherwise); a login of a vault the app has not opened yet shows without one.
 The extension works without the network: Face ID, the keep box, the vault key, then that one username and password.
-The person turns it on in iOS Settings › General › AutoFill & Passwords › Taskdesk. The crypto is tested on both
+The person turns it on in iOS Settings › General › AutoFill & Passwords › Taskdesk. It answers every way iOS asks:
+a suggestion above the keyboard (the request-based calls of iOS 17+), the list (also the passkey-capable list call,
+which gets the passwords), verification codes (iOS 18+, below) and long-press a field › AutoFill › Passwords (iOS 18+,
+`ProvidesTextToInsert`: pick a login, then its username, password or code to insert). Face ID starts only once the
+sheet is on screen (`viewDidAppear`), and a failure never closes the sheet: the list stays with the reason on top, so
+a cancelled Face ID can be tried again. The sheet's view is pinned with constraints (a frame copied before iOS sized
+the sheet left it blank). Passkeys are not in the vaults yet. The crypto is tested on both
 ends with `server/pwfield.cases.json` (`server/pwstore.test.ts`, `ios/TaskdeskTests/PasswordVaultTests.swift`).
 
 Android (`android/app/src/main/java/dev/taskdesk/mobile/vault/Passwords.kt`, `ui/Passwords.kt`, `autofill/`) reads the
@@ -107,11 +124,100 @@ same `GET /api/vault/passwords` and changes the level with the same `POST /api/v
   app could name any site in its views); an app fits only a login that names it as `androidapp://<package>`.
   Everything else is the person's own pick from the list, which names the app. Same host rule as `login_fill`: the
   same host, a subdomain, then the same registrable domain. A lone email field (a contact form) offers nothing. All
-  levels fill (they are the person's own devices; "never" is about agents). Nothing is saved from other apps.
+  levels fill (they are the person's own devices; "never" is about agents). New logins can be saved from other
+  apps (below).
 - Copying a password or code is the person's own tap; the clipboard entry is marked sensitive and cleared after a
   minute. The Passwords pages and the fill screen are FLAG_SECURE.
 - The crypto is tested with `server/pwstore.cases.json` (written by `scripts/pwstore-cases.ts`, opened by
   `PasswordsTest`).
+
+## Saving from other apps
+
+Both phone apps save a login typed into another app or a web page into a Taskdesk vault, and every vault level takes
+it (agents can save into "never" vaults too; saving needs no key, only the vault's public key):
+
+- Android: the autofill service asks to save what was typed into a password field (`SaveInfo`; the system's sheet,
+  then `autofill/SaveActivity.kt`), and Credential Manager offers "Save to <vault>" when an app saves a password
+  (`onBeginCreateCredentialRequest`, Android 14+).
+- iPhone: the AutoFill extension takes iOS's save requests (`ASSavePasswordRequest`, iOS 26.2+, the
+  `SupportsSavePasswordCredentials` capability; `SaveView` in `ios/TaskdeskAutoFill`). Older iOS versions never ask a
+  third-party password manager to save, so there the login is added in the app.
+
+The screen shows the login, its site or app and the vault (the one that already has a login for the site first).
+Save asks for the person's approval (Face ID, fingerprint, face or screen lock), and only then does the phone seal the
+username and password itself to the vault's public key (`PwSave.body` on both phones, the AAD of `fieldAad` with an
+item id the phone made) and send them through `POST /api/vault/passwords/item` (`putSealedItem`). A vault the phone
+can open is opened for that moment: a login already there for the same site or app and username gets the new
+password (the old one goes to the item's history) instead of a copy, and the same password again saves nothing.
+
+Where a login belongs: a page's address only from a known browser (Android) or the site iOS names, an app as
+`androidapp://<package>`, which the server keeps in `urls` but never as a host (`appUrl` in `pwstore.ts`; agents and
+`login_fill` match hosts only; importers keep these addresses too), so the next fill finds the app again.
+
+While the server cannot be reached the sealed save waits on the phone (Android: the no-backup folder; iPhone: the
+Keychain group shared with the extension) and goes with the next refresh; a save the server refuses is dropped. The
+iPhone extension sends at once itself when the phone reaches the server over Tailscale (the app shares its address
+and pairing token in that Keychain group, this device only); a server on the Taskdesk network is reached only through
+the app's node, so there the app sends it when it opens. The new login fills at once on the iPhone (it joins the
+vaults as last seen and iOS's QuickType list). Tests: `server/pwstore.test.ts`, Android `PasswordsTest`, iOS
+`PasswordVaultTests`.
+
+## Verification codes
+
+A login's `otp` field (an otpauth://totp/… link or a bare base32 secret) gives its one-time codes, on every device
+the same way (RFC 6238, SHA-1/256/512, 6 to 10 digits, a period of 10 to 300 s): the server for agents
+(`parseTotp`/`totpCode` in `onepass.ts`), the iPhone (`PwTotp` in `PasswordShared.swift`) and Android (`Totp` in
+`vault/Passwords.kt`), each tested with RFC 6238's own vectors.
+
+- Filling: the iPhone's AutoFill extension is a verification-code provider (iOS 18+, `ProvidesOneTimeCodes`): after
+  an unlock the app tells iOS a code entry per login with a code (`ASOneTimeCodeCredentialIdentity`, label = title and
+  username), and the code field's suggestion or list opens the login with Face ID and fills the current code
+  (`completeOneTimeCodeRequest`). Android's autofill fills one-time-code fields of the same login.
+- Adding: Taskdesk is the phone's app for setting up codes. The iPhone app opens otpauth:// links (a site's QR code
+  scanned with the camera, a tapped link, and iOS Settings › General › AutoFill & Passwords › Set Up Verification
+  Codes Using › Taskdesk, which the provider capability puts it into): `AddCodeSheet` in `PasswordCodes.swift`.
+  Android: `autofill/AddCodeActivity.kt` takes `otpauth://totp` links. Both show the site, the account and the code
+  now, open the vaults with the approval, offer the login the code belongs to first (the issuer in the title or a
+  host, the account as the username; `PwOtpLink.ranks` / `PwCode.ranks`) or a new login, and save the link as the
+  `otp` field, sealed on the phone to the vault's key like every other field (`putSealedItem`). Only TOTP: an HOTP
+  link or odd settings are refused with a word why.
+
+## Passkeys
+
+Taskdesk's vaults hold passkeys, and both phone apps are the phone's passkey provider: a site that asks for a new
+passkey can save it in Taskdesk, and signs in with it again from Taskdesk (Safari and apps on the iPhone, browsers and
+apps on Android 14+).
+
+- Item: kind `passkey`, its website the relying party (`https://<rpId>`, the host is the rpId), its `username` field
+  the account name, and one sealed field `passkey` with JSON `{v: 1, rpId, credentialId, userHandle, userName,
+  userDisplayName?, key, alg: -7, createdAt}` (`Passkey` in `pwstore.ts`; ids and the 32-byte P-256 key base64url).
+  Sealed on the phone to the vault's public key like every field, sent through `putSealedItem`
+  (`POST /api/vault/passwords/item`), so the server never sees the key. The web's item route refuses passkeys; agents
+  cannot list, fill, change or move them (`agentChange` refuses every item that is not a login, except the delete into
+  the archive). They are not website logins of `login_fill`; the server browser's passkeys stay on the person's
+  computer (`passkeyrelay.ts`).
+- WebAuthn: ES256 only, attestation `none`, AAGUID `e7dd4194-41b1-43a8-bf5d-a22712a8583e` (Taskdesk), flags user
+  present + verified + backup eligible + backed up, sign count always 0 (a synced passkey has no counter a site could
+  check, like iCloud Keychain and Google Password Manager). The reference is `server/webauthn.ts` (CBOR, authenticator
+  data, attestation object, signature, and the site's checks); `server/webauthn.test.ts` makes
+  `server/passkey.cases.json` once, which the iPhone (`PasskeyTests`) and Android (`PasskeysTest`) match byte for byte
+  and whose signature they verify.
+- iPhone (`ProvidesPasskeys`, iOS 17+; `Passkeys.swift` shared by the app and the AutoFill extension): after an
+  unlock the app tells iOS one `ASPasskeyCredentialIdentity` per passkey (rpId, user name, credential id, user handle);
+  a sign-in from the suggestion or from Taskdesk's list asks Face ID, opens the vault's key, signs and answers
+  `completeAssertionRequest`. A new passkey (`prepareInterface(forPasskeyRegistration:)`) shows the site, the account
+  and the vault; Save asks Face ID, makes the key on the phone, seals it to the vault and answers
+  `completeRegistrationRequest`; the sealed item waits on the phone (`PwShared.pending`) until it reaches the server,
+  like a saved login, and fills at once from the phone's copy.
+- Android (`autofill/PasskeyActivity.kt`, `vault/Passkeys.kt`; Credential Manager, Android 14+): `TaskdeskCredentials`
+  offers "Save to <vault>" for a `CreatePublicKeyCredentialRequest` and one entry per fitting passkey for a
+  `BeginGetPublicKeyCredentialOption`; each opens the approval (fingerprint, face or screen lock). The origin: a
+  browser on Google's list of privileged browsers (`res/raw/privileged_browsers.json`, from
+  gstatic.com/gpm-passkeys-privileged-apps/apps.json) names the page, and its client data hash is used as given; any
+  other app gets `android:apk-key-hash:<…>` and must be allowed by the site's Digital Asset Links
+  (`https://<rpId>/.well-known/assetlinks.json`, `get_login_creds` for that package and signing certificate), else
+  Taskdesk refuses.
+- The phones never write a passkey back on use (no counter), so a sign-in works offline from the phone's copy.
 
 ## Password-manager role on the devices (assessment, 07.12.2026)
 
@@ -120,7 +226,7 @@ can fill from Taskdesk:
 
 | Platform | System API | Verdict |
 | --- | --- | --- |
-| iPhone | AutoFill Credential Provider extension (`ASCredentialProviderViewController`, Settings › Passwords › AutoFill) | Built (see "On the phone" below). |
+| iPhone | AutoFill Credential Provider extension (`ASCredentialProviderViewController`, Settings › Passwords › AutoFill) | Built (see "On the phone" above). |
 | Android | `AutofillService` (Android 8+) and Credential Manager's `CredentialProviderService` (Android 14+) | Built (see "On the phone"): both, from the phone's cached vaults, each fill behind the approval. Needs Android 12+ (key agreement in the Keystore). |
 | Mac | the same AutoFill Credential Provider extension, inside a native app bundle | Not simple: the desktop app is Electron, so it would need a native app extension embedded, signed and provisioned with it. Left out for now. |
 | Windows | no system API for third-party password autofill (Windows 11's plugin API covers passkeys only) | Not possible without a browser extension. Left out. |

@@ -6,12 +6,15 @@ import dev.taskdesk.mobile.autofill.Fields
 import dev.taskdesk.mobile.secure.Crypto
 import dev.taskdesk.mobile.secure.SealPurpose
 import dev.taskdesk.mobile.vault.PwCard
+import dev.taskdesk.mobile.vault.PwCode
+import dev.taskdesk.mobile.vault.PwVault
 import dev.taskdesk.mobile.vault.PwItem
 import dev.taskdesk.mobile.vault.PwPage
 import dev.taskdesk.mobile.vault.Passwords
 import dev.taskdesk.mobile.vault.PwKeys
 import dev.taskdesk.mobile.vault.PwLevel
 import dev.taskdesk.mobile.vault.PwMatch
+import dev.taskdesk.mobile.vault.PwSave
 import dev.taskdesk.mobile.vault.Totp
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -83,6 +86,52 @@ class PasswordsTest {
         assertTrue(runCatching { Crypto.open(v.keep!!, cases["publicKey"]!!.jsonPrimitive.content, SealPurpose.RELEASE, person, v.slug, agreeWith(cases["d"]!!.jsonPrimitive.content)) }.isFailure)
     }
 
+    /** A login saved from another app (SaveActivity): sealed here to the vault's key, opened with that key. */
+    @Test
+    fun savesALoginSealedToTheVault() {
+        val raw = json.decodeFromJsonElement(PwPage.serializer(), cases["page"]!!)
+        val (list, all) = Passwords.parse(raw, Crypto.keyCode(cases["publicKey"]!!.jsonPrimitive.content))
+        val v = list.vaults.single()
+        val key = PwKeys.parse(String(Crypto.open(v.keep!!, cases["publicKey"]!!.jsonPrimitive.content, SealPurpose.KEEP, raw.person, v.slug, agreeWith(cases["d"]!!.jsonPrimitive.content))))
+        // Where it belongs: a page only from a known browser, an app by its package, else the person types it.
+        assertEquals("https://github.com", PwSave.urlFor("com.android.chrome", "www.github.com"))
+        assertEquals("androidapp://com.example.app", PwSave.urlFor("com.example.app", "github.com"))
+        assertEquals(null, PwSave.urlFor("com.android.chrome", null))
+        // A new login: its own id (in every field's AAD), both fields sealed to the vault, nothing in the clear.
+        val body = PwSave.body(raw.person, v, "Example app", "androidapp://com.example.app", " casey ", "s3cret-pw")
+        val id = body["id"] as String
+        assertTrue(Regex("^[a-z0-9]{26}$").matches(id))
+        assertEquals(listOf("androidapp://com.example.app"), body["urls"])
+        assertEquals("login", body["kind"])
+        @Suppress("UNCHECKED_CAST") val fields = body["fields"] as Map<String, Map<String, Any?>>
+        assertFalse(body.toString().contains("s3cret-pw"))
+        fun sealed(m: Map<String, Any?>) = dev.taskdesk.mobile.secure.Sealed(m["v"] as Int, m["epk"] as String, m["box"] as String, m["kid"] as String)
+        assertEquals(Crypto.keyCode(v.publicKey), fields.getValue("password")["kid"])
+        assertEquals("s3cret-pw", PwKeys.openField(key, v.publicKey, id, "password", sealed(fields.getValue("password"))))
+        assertEquals("casey", PwKeys.openField(key, v.publicKey, id, "username", sealed(fields.getValue("username"))))
+        assertTrue(runCatching { PwKeys.openField(key, v.publicKey, "b".repeat(26), "password", sealed(fields.getValue("password"))) }.isFailure)
+        // The same app and username again: the login there gets the new password (and the app), no copy.
+        val login = all.getValue(v.slug).items.first { it.kind == "login" }.copy(urls = listOf("androidapp://com.example.app"))
+        val userOf: (dev.taskdesk.mobile.vault.PwItem) -> String? = { it.fields["username"]?.let { s -> PwKeys.openField(key, v.publicKey, it.id, "username", s) } }
+        val name = userOf(login)!!
+        assertEquals(login, PwSave.existing(listOf(login), "com.example.app", null, name.uppercase(), userOf))
+        assertEquals(null, PwSave.existing(listOf(login), "com.example.app", null, "someone-else", userOf))
+        assertEquals(null, PwSave.existing(listOf(login), "com.other.app", null, name, userOf))
+        val change = PwSave.body(raw.person, v, "ignored", "https://example.com", name, "n3w-pw", existing = login)
+        assertEquals(login.id, change["id"])
+        assertEquals(null, change["title"])
+        assertEquals(listOf("androidapp://com.example.app", "https://example.com"), change["urls"])
+        @Suppress("UNCHECKED_CAST") val changed = change["fields"] as Map<String, Map<String, Any?>>
+        assertEquals(setOf("password"), changed.keys)
+        assertEquals("n3w-pw", PwKeys.openField(key, v.publicKey, login.id, "password", sealed(changed.getValue("password"))))
+        assertTrue(runCatching { PwSave.body(raw.person, v, "x", null, "u", "") }.isFailure)
+        // The vault offered first holds a login for this app.
+        assertEquals(v, PwSave.suggestedVault(list.vaults, mapOf(v.slug to all.getValue(v.slug).copy(items = listOf(login))), "com.example.app", null))
+        // A login over two screens: the username from the first, the password from the last.
+        assertEquals("casey" to "pw2", Fields.loginOf(listOf("casey" to null, null to "pw1", null to "pw2")))
+        assertEquals(null, Fields.loginOf(listOf("casey" to null)))
+    }
+
     @Test
     fun keyOfAnOldTokenIsPadded() {
         val k = ByteArray(31) { (it + 1).toByte() }
@@ -107,6 +156,44 @@ class PasswordsTest {
         assertEquals("081804", Totp.code(secret, 1_111_111_109_000))
         assertEquals("94287082", Totp.code("otpauth://totp/x?secret=$secret&digits=8", 59_000))
         assertEquals(1, Totp.secondsLeft(secret, 59_000))
+    }
+
+    @Test
+    fun totpOtherAlgorithms() {
+        // RFC 6238 appendix B: SHA-256 and SHA-512 (their own longer secrets), and a time past 2^32 seconds.
+        val s256 = base32("12345678901234567890123456789012".toByteArray())
+        val s512 = base32("1234567890123456789012345678901234567890123456789012345678901234".toByteArray())
+        assertEquals("46119246", Totp.code("otpauth://totp/x?secret=$s256&digits=8&algorithm=SHA256", 59_000))
+        assertEquals("90693936", Totp.code("otpauth://totp/x?secret=$s512&digits=8&algorithm=SHA512", 59_000))
+        assertEquals("65353130", Totp.code("otpauth://totp/x?secret=${base32("12345678901234567890".toByteArray())}&digits=8", 20_000_000_000_000))
+    }
+
+    @Test
+    fun codeLinks() {
+        val c = PwCode.parse("otpauth://totp/GitHub:alice%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub")!!
+        assertEquals("GitHub", c.issuer)
+        assertEquals("alice@example.com", c.account)
+        assertEquals("Acme Corp", PwCode.parse("otpauth://totp/Acme%20Corp:bob?secret=JBSWY3DPEHPK3PXP")!!.issuer)
+        assertEquals(null, PwCode.parse("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&digits=4"))
+        assertEquals(null, PwCode.parse("otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP"))
+        assertEquals(null, PwCode.parse("otpauth://totp/x?secret=JBSW"))
+        assertEquals(null, PwCode.parse("https://example.com"))
+        val v = PwVault("v", "V")
+        fun item(id: String, title: String, host: String) = PwItem(id.repeat(26), title = title, hosts = listOf(host))
+        val rows = listOf(
+            Triple(v, item("a", "Mail", "mail.example.com"), "alice@example.com"),
+            Triple(v, item("b", "GitHub (work)", "github.com"), "bob"),
+            Triple(v, item("c", "GitHub", "github.com"), "alice@example.com"),
+            Triple(v, item("d", "Bank", "bank.example"), null),
+        )
+        assertEquals(listOf("c", "b", "a"), c.ranks(rows).map { it.second.id.take(1) })
+    }
+
+    @Test
+    fun autofillActivitiesAreDeclared() {
+        // The system starts these from PendingIntents and links: one missing from the manifest fails only on a phone.
+        val m = File("src/main/AndroidManifest.xml").readText()
+        for (a in listOf(".autofill.FillActivity", ".autofill.SaveActivity", ".autofill.AddCodeActivity")) assertTrue(a, m.contains("android:name=\"$a\""))
     }
 
     private fun login(vararg urls: String, hosts: List<String> = emptyList()) = PwItem("a".repeat(26), title = "x", urls = urls.toList(), hosts = hosts)

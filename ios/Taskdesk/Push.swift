@@ -21,6 +21,9 @@ final class Push: NSObject, ObservableObject {
     @Published var openMac = false
     /// A tap on a to-do reminder: open the To-dos list.
     @Published var openTodos = false
+    /// A priority task's card came in while the app is open (`priority: true` in the push): the list loads again at
+    /// once and shows its in-app heads-up instead of the system banner (TaskListView, PriorityHeadsUp).
+    @Published var priorityCard: String?
     @Published private(set) var permission: UNAuthorizationStatus = .notDetermined
     /// nil until the server answered; false: neither an Apple push key (TASKDESK_APNS_*) nor the push relay reaches this phone.
     @Published private(set) var serverReady: Bool?
@@ -255,6 +258,12 @@ extension Push: UNUserNotificationCenterDelegate {
             await ApprovalCenter.shared.refresh(force: true)
             return [.list]
         }
+        // A priority task's card: the app's own heads-up shows it (not while that task is open), with a sound.
+        let info = PushSeal.opened(notification.request.content.userInfo)
+        if info["priority"] as? Bool == true, let id = info["taskId"] as? String {
+            await MainActor.run { Push.shared.priorityCard = id }
+            return [.list, .sound]
+        }
         return [.banner, .list, .sound]
     }
 
@@ -262,6 +271,11 @@ extension Push: UNUserNotificationCenterDelegate {
         let info = PushSeal.opened(response.notification.request.content.userInfo)
         if response.actionIdentifier != UNNotificationDefaultActionIdentifier && response.actionIdentifier != UNNotificationDismissActionIdentifier {
             await Push.perform(response.actionIdentifier, info: info, text: (response as? UNTextInputNotificationResponse)?.userText)
+            return
+        }
+        // A computer that asks to be paired (grant "pair-<id>", server macchannel.ts): Your computer, where Allow decides.
+        if info["open"] as? String == "mac", (info["grant"] as? String)?.hasPrefix("pair-") == true {
+            await MainActor.run { Push.shared.openMac = true }
             return
         }
         if ["vault", "mac"].contains(info["open"] as? String) {

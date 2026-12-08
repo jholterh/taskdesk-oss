@@ -9,10 +9,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { api, type Issue, type IssueFields, type IssueGroup, type IssueList, type IssueStatus, type Task } from "./api.ts";
 import { I } from "./icons.tsx";
+import { Select } from "./ui.tsx";
 import { needsYou } from "./view.ts";
-import { LANES, LIST_ORDER, PRIORITY_NAMES, STATUS_NAMES, byDone, byPriority, dropInto, laneOf, matches, type LaneId } from "./issues.ts";
+import { LANES, LIST_ORDER, PRIORITY_NAMES, STATUS_NAMES, addFieldsFor, byDone, byPriority, dropInto, issueBack, issueChangeText, laneOf, matches, type AddTarget, type LaneId } from "./issues.ts";
 import { GROUP_COLORS, REMIND_STEPS, dueLabel, hasTime, remindLabel } from "./todos.ts";
 import { NEW_TODO, TODOS_EVENT } from "./Todos.tsx";
+import { record, undoable } from "./undo.ts";
+
+/** After an undo: every list of to-dos loads again (this page, the sidebar). */
+const reloadTodos = () => void window.dispatchEvent(new Event(TODOS_EVENT));
 
 const store = {
   get: (k: string) => {
@@ -108,14 +113,14 @@ function Avatar({ who, people, task }: { who: string | null; people: IssueList["
   if (!who) return <span className="is-av none" data-tip="Nobody yet" />;
   const name = people.find((p) => p.id === who)?.name ?? who;
   return (
-    <span className="is-av person" data-tip={name === "You" ? "You do it" : name}>
+    <span className="is-av person" data-tip={name === "You" ? "I do it" : name}>
       {(name === "You" ? "Y" : name[0] ?? "?").toUpperCase()}
     </span>
   );
 }
 
 /** The live state of an agent's task: working (with its Now line), needs you, or done. */
-function AgentState({ task }: { task?: Task }) {
+export function AgentState({ task }: { task?: Task }) {
   if (!task) return null;
   if (task.status === "archived") return <span className="is-pill done">Archived</span>;
   if (needsYou(task)) return <span className="is-pill needs"><i />{task.pending === "done" ? "Done · check it" : "Needs you"}</span>;
@@ -126,7 +131,7 @@ function AgentState({ task }: { task?: Task }) {
 const pad = (n: number) => String(n).padStart(2, "0");
 const dayOf = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 
-function Due({ due, done }: { due?: string; done?: boolean }) {
+export function Due({ due, done }: { due?: string; done?: boolean }) {
   if (!due) return null;
   const l = dueLabel(due);
   return <span className={`is-due ${done ? "" : l.tone}`}>{l.text}</span>;
@@ -139,13 +144,29 @@ type Props = {
   multi: boolean;
   onOpenTask: (t: Task) => void;
   onTick: (t: Task, i: number, done?: boolean) => Promise<unknown>;
-  flash: (m: string) => void;
+  flash: (m: string, o?: { undo?: boolean }) => void;
   onBack: () => void;
+  /** Beside a task (web/side.ts, the split version): always the list, the page keys only after a click into it. */
+  side?: boolean;
+  /** The full page: its button to show the to-dos beside the task instead (⇧J). */
+  onBeside?: () => void;
 };
 
-export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash, onBack }: Props) {
+export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash, onBack, side = false, onBeside }: Props) {
   const [data, setData] = useState<IssueList | null>(null);
-  const [view, setView] = useState<"board" | "list">(() => (store.get("issues:view") === "list" ? "list" : "board"));
+  const [savedView, setView] = useState<"board" | "list">(() => (store.get("issues:view") === "list" ? "list" : "board"));
+  const view = side ? "list" : savedView;
+  // Beside a task the page's keys work only while the person works in it (the last click was inside).
+  const rootRef = useRef<HTMLElement>(null);
+  const active = useRef(!side);
+  useEffect(() => {
+    if (!side) return;
+    const on = (e: PointerEvent) => {
+      active.current = !!rootRef.current?.contains(e.target as Node);
+    };
+    window.addEventListener("pointerdown", on, true);
+    return () => window.removeEventListener("pointerdown", on, true);
+  }, [side]);
   const [group, setGroup] = useState<string>(() => store.get("issues:group") ?? "all");
   const [mine, setMine] = useState(() => store.get("issues:mine") === "1");
   const [listBy, setListBy] = useState<"status" | "who">(() => (store.get("issues:listBy") === "who" ? "who" : "status"));
@@ -153,12 +174,16 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
   const [sel, setSel] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
   const [showOldDone, setShowOldDone] = useState(false);
+  /** Board columns folded to a thin strip (this device), e.g. Done. */
+  const [shutLanes, setShutLanes] = useState<LaneId[]>(() => (store.get("issues:folded") ?? "").split(",").filter((x): x is LaneId => LANES.some((l) => l.id === x)));
+  useEffect(() => store.set("issues:folded", shutLanes.join(",")), [shutLanes]);
+  const toggleFold = (id: LaneId) => setShutLanes((f) => (f.includes(id) ? f.filter((x) => x !== id) : [...f, id]));
   const [menu, setMenu] = useState(false);
   const [groupsOpen, setGroupsOpen] = useState(false);
-  const [undo, setUndo] = useState<{ text: string; run: () => void } | null>(null);
+  const [addingAt, setAddingAt] = useState<string | null>(null);
+  // Undo (Z): every change here goes on the app's one history (undo.ts); App.tsx's Z takes them back, newest first.
   const [importing, setImporting] = useState(false);
   const addRef = useRef<HTMLInputElement>(null);
-  const undoRef = useRef<{ text: string; run: () => void } | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(() => {
@@ -179,16 +204,10 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
     window.addEventListener(NEW_TODO, on);
     return () => window.removeEventListener(NEW_TODO, on);
   }, []);
-  useEffect(() => store.set("issues:view", view), [view]);
+  useEffect(() => store.set("issues:view", savedView), [savedView]);
   useEffect(() => store.set("issues:group", group), [group]);
   useEffect(() => store.set("issues:mine", mine ? "1" : "0"), [mine]);
   useEffect(() => store.set("issues:listBy", listBy), [listBy]);
-  useEffect(() => {
-    undoRef.current = undo;
-    if (!undo) return;
-    const t = setTimeout(() => setUndo(null), 6000);
-    return () => clearTimeout(t);
-  }, [undo]);
 
   const me = data?.me ?? "me";
   const people = data?.people ?? [];
@@ -202,6 +221,8 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
   /** Change an issue at once on screen, then on the server; on an error load the truth again. */
   const edit = useCallback(
     (i: Issue, fields: IssueFields) => {
+      const back = issueBack(i, fields);
+      record(issueChangeText(i, fields), () => api.editIssue(i.id, back).then(reloadTodos));
       setData((d) => (d ? { ...d, issues: d.issues.map((x) => (x.id === i.id ? optimistic(x, fields) : x)) } : d));
       return api.editIssue(i.id, fields).then(
         (n) => setData((d) => (d ? { ...d, issues: d.issues.map((x) => (x.id === n.id ? n : x)) } : d)),
@@ -221,11 +242,20 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
         return;
       }
       setData((d) => (d ? { ...d, issues: d.issues.map((x) => (x.id === i.id ? { ...x, assignee: "agent", status: "progress" } : x)) } : d));
-      api.todoTask({ id: i.id }, note).then(
-        (t) => {
-          flash(`${i.key}: an agent started on it`);
+      undoable(
+        `Started an agent on “${i.text.slice(0, 40)}”`,
+        () => api.todoTask({ id: i.id }, note),
+        async (t) => {
+          // The agent stops, its task goes, and the to-do is back where it was.
+          await api.action(t.id, "stop").catch(() => {});
+          await api.action(t.id, "delete");
+          await api.editIssue(i.id, { assignee: i.assignee, status: i.status, taskId: i.taskId ?? null });
+          reloadTodos();
+        },
+      ).then(
+        () => {
+          flash(`An agent started on "${i.text.slice(0, 40)}"`, { undo: true });
           load();
-          void t;
         },
         (e: Error) => {
           flash(e.message);
@@ -240,16 +270,8 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
     (i: Issue) => {
       setData((d) => (d ? { ...d, issues: d.issues.filter((x) => x.id !== i.id) } : d));
       if (open === i.id) setOpen(null);
-      api.deleteIssue(i.id).then(
-        () =>
-          setUndo({
-            text: `Deleted ${i.key}`,
-            run: () =>
-              api.restoreIssue(i).then(
-                () => load(),
-                (e: Error) => flash(e.message),
-              ),
-          }),
+      undoable(`Deleted “${i.text.slice(0, 40)}”`, () => api.deleteIssue(i.id), () => api.restoreIssue(i).then(reloadTodos)).then(
+        () => flash(`Deleted “${i.text.slice(0, 40)}”`, { undo: true }),
         (e: Error) => {
           flash(e.message);
           load();
@@ -291,7 +313,7 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
   const sections = useMemo(() => {
     if (listBy === "status")
       return LIST_ORDER.map((s) => ({ id: s, title: STATUS_NAMES[s], icon: <StatusIcon s={s} />, items: shown.filter((i) => i.status === s).sort(s === "done" || s === "canceled" ? byDone : byPriority) }));
-    const who = [{ id: "agent", name: "Agents" }, ...people.map((p) => ({ id: p.id, name: p.id === me ? "You" : p.name })), { id: "", name: "Nobody yet" }];
+    const who = [{ id: "agent", name: "An agent" }, ...people.map((p) => ({ id: p.id, name: p.id === me ? "You" : p.name })), { id: "", name: "Nobody yet" }];
     return who.map((w) => ({ id: w.id || "none", title: w.name, icon: <Avatar who={w.id || null} people={people} />, items: shown.filter((i) => (i.assignee ?? "") === w.id && i.status !== "done" && i.status !== "canceled").sort(byPriority) }));
   }, [listBy, shown, people, me]);
   const [folded, setFolded] = useState<Record<string, boolean>>({ done: true, canceled: true });
@@ -309,15 +331,38 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
     if (!title) return;
     const g = group !== "all" && group !== "none" ? group : undefined;
     const fields: IssueFields & { title: string } = { title, tidy: true, ...(g ? { group: g } : {}), assignee: how === "me" ? me : null, status: how === "me" ? "todo" : "backlog" };
-    api.addIssue(fields).then(
+    undoable(`Added “${title.slice(0, 40)}”`, () => api.addIssue(fields), (i) => api.deleteIssue(i.id).then(reloadTodos)).then(
       (i) => {
         setData((d) => (d ? { ...d, issues: [...d.issues.filter((x) => x.id !== i.id), i] } : d));
         setSel(i.id);
         if (how === "agent") startAgent(i);
-        else flash(`${i.key} added${how === "me" ? " for you" : " to the backlog"}: an agent files and labels it`);
+        else flash(`Added${how === "me" ? " to your to-dos" : " to the inbox"}. We sort and tag it for you.`, { undo: true });
       },
       (e: Error) => flash(e.message),
     );
+  };
+
+  /** Add directly into a specific board column or list section (from its top-right + button). */
+  const addAt = (raw: string, target: AddTarget, label: string) => {
+    const title = raw.trim();
+    if (!title) return;
+    const g = group !== "all" && group !== "none" ? group : undefined;
+    const init = addFieldsFor(target, me);
+    const fields: IssueFields & { title: string } = { title, tidy: true, ...(g ? { group: g } : {}), status: init.status, assignee: init.assignee };
+    undoable(`Added “${title.slice(0, 40)}”`, () => api.addIssue(fields), (i) => api.deleteIssue(i.id).then(reloadTodos)).then(
+      (i) => {
+        setData((d) => (d ? { ...d, issues: [...d.issues.filter((x) => x.id !== i.id), i] } : d));
+        setSel(i.id);
+        if (init.startAgent) startAgent(i);
+        else flash(`Added to ${label}. We sort and tag it for you.`, { undo: true });
+      },
+      (e: Error) => flash(e.message),
+    );
+  };
+
+  const openInlineAdd = (key: string, unfoldSec?: string) => {
+    if (unfoldSec) setFolded((f) => (f[unfoldSec] ? { ...f, [unfoldSec]: false } : f));
+    setAddingAt((cur) => (cur === key ? null : key));
   };
 
   // Page keys: before the app's own (capture), only when not typing and no dialog is open.
@@ -330,6 +375,7 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
     };
     const on = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || document.querySelector(".scrim")) return;
+      if (!active.current && !rootRef.current?.contains(document.activeElement)) return;
       const s = keyState.current;
       const take = () => {
         e.preventDefault();
@@ -337,13 +383,18 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
       };
       if (e.key === "Escape") {
         if (typing()) {
+          if (document.activeElement?.closest(".is-inline-add")) {
+            take();
+            setAddingAt(null);
+            return;
+          }
           if (document.activeElement?.closest(".issues-pg")) {
             take();
             (document.activeElement as HTMLElement).blur();
           }
           return;
         }
-        if (menu || groupsOpen) return take(), setMenu(false), setGroupsOpen(false);
+        if (menu || groupsOpen || addingAt) return take(), setMenu(false), setGroupsOpen(false), setAddingAt(null);
         if (s.open) return take(), setOpen(null);
         return;
       }
@@ -365,11 +416,6 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
       if (k === "c") return take(), addRef.current?.focus();
       if (k === "/") return take(), searchRef.current?.focus();
       if (k === "v") return take(), setView((v) => (v === "board" ? "list" : "board"));
-      if (k === "z" && undoRef.current) {
-        take();
-        undoRef.current.run();
-        return setUndo(null);
-      }
       if (!i) return;
       if (k === "Enter") return take(), setOpen(i.id);
       if (k === "s") return take(), void edit(i, { status: STATUS_ORDER[(STATUS_ORDER.indexOf(i.status) + 1) % 5] });
@@ -381,7 +427,7 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
     };
     window.addEventListener("keydown", on, true);
     return () => window.removeEventListener("keydown", on, true);
-  }, [edit, startAgent, remove, me, menu, groupsOpen]);
+  }, [edit, startAgent, remove, me, menu, groupsOpen, addingAt]);
 
   // Drag and drop on the board.
   const [drag, setDrag] = useState<string | null>(null);
@@ -442,8 +488,12 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
         }}
       >
         <div className="is-card-top">
-          {g && <span className="is-gdot" style={{ background: g.color }} />}
-          <span className="is-key">{i.key}</span>
+          {g && (
+            <span className="is-card-group">
+              <span className="is-gdot" style={{ background: g.color }} />
+              {g.name}
+            </span>
+          )}
           <span className="sp" />
           {i.priority > 0 && <PriorityIcon p={i.priority} />}
           <Avatar who={i.assignee} people={people} task={t} />
@@ -506,17 +556,17 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
   const laneTitle: Record<LaneId, ReactNode> = {
     backlog: (
       <>
-        <StatusIcon s="backlog" /> Backlog
+        <StatusIcon s="backlog" /> Inbox
       </>
     ),
     people: (
       <>
-        <I.user /> {multi ? "People do it" : "You do it"}
+        <I.user /> {multi ? "We do it" : "I do it"}
       </>
     ),
     agents: (
       <>
-        <I.orchestrator /> Agents
+        <I.orchestrator /> Agent does it
       </>
     ),
     done: (
@@ -525,17 +575,19 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
       </>
     ),
   };
-  const laneHint: Record<LaneId, string> = { backlog: "not started", people: "by due date", agents: "live", done: showOldDone ? "all" : "last 14 days" };
+  const laneHint: Record<LaneId, string> = { backlog: "not started", people: "by due date", agents: "working on it", done: showOldDone ? "all" : "last 14 days" };
 
   const board = (
-    <div className="is-board">
+    <div className="is-board" style={{ gridTemplateColumns: LANES.map((l) => (shutLanes.includes(l.id) ? "44px" : "var(--lane-w)")).join(" ") }}>
       {LANES.map((l) => {
         const items = l.id === "done" ? doneShown : lanes[l.id];
         const n = items.length + (l.id === "people" ? cards.length : 0);
+        const shut = shutLanes.includes(l.id);
+        const name = LANES.find((x) => x.id === l.id)?.name ?? l.id;
         return (
           <section
             key={l.id}
-            className={`is-lane ${l.id} ${over?.lane === l.id ? "over" : ""}`}
+            className={`is-lane ${l.id} ${shut ? "folded" : ""} ${over?.lane === l.id ? "over" : ""}`}
             data-lane={l.id}
             onDragOver={(e) => {
               if (!drag) return;
@@ -553,12 +605,46 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
               drop(l.id, over?.lane === l.id ? over.before : null);
             }}
           >
+            {shut ? (
+              <button type="button" className="is-lane-strip" onClick={() => toggleFold(l.id)} aria-label={`Show the column ${name}`} data-tip={`Show ${name}`}>
+                <I.chevron />
+                <span className="n">{n}</span>
+                <span className="is-lane-vname">{laneTitle[l.id]}</span>
+              </button>
+            ) : (
             <header className="is-lane-head">
-              {laneTitle[l.id]}
+              <span className="is-lane-title">{laneTitle[l.id]}</span>
               <span className="n">{n}</span>
+              <span className="sp" />
               <span className="hint">{laneHint[l.id]}</span>
+              <span className="is-lane-acts">
+                <button
+                  type="button"
+                  className={`is-lane-add ${addingAt === `lane:${l.id}` ? "on" : ""}`}
+                  onClick={() => openInlineAdd(`lane:${l.id}`)}
+                  aria-label={`Add to ${l.id === "people" && multi ? "We do it" : name}`}
+                  data-tip={`Add to ${l.id === "people" && multi ? "We do it" : name}`}
+                >
+                  <I.plus />
+                </button>
+                <button type="button" className="is-lane-fold" onClick={() => toggleFold(l.id)} aria-label={`Fold the column ${name}`} data-tip="Fold this column">
+                  <I.chevron />
+                </button>
+              </span>
             </header>
-            <div className="is-lane-body">
+            )}
+            {!shut && <div className="is-lane-body">
+              {addingAt === `lane:${l.id}` && (
+                <InlineAdd
+                  variant="card"
+                  placeholder={l.id === "agents" ? "Start an agent on…" : `Add to ${l.id === "people" && multi ? "We do it" : name}…`}
+                  submitLabel={l.id === "agents" ? "Start" : "Add"}
+                  agent={l.id === "agents"}
+                  group={groupOf(group)}
+                  onAdd={(t) => addAt(t, { kind: "lane", lane: l.id }, l.id === "people" && multi ? "We do it" : name)}
+                  onClose={() => setAddingAt(null)}
+                />
+              )}
               {items.map(card)}
               {l.id === "people" && cards.map(cardTodo)}
               {l.id === "agents" && <div className={`is-drophint ${drag && laneOf(byId(drag)!) !== "agents" ? "on" : ""}`}>Drop here: an agent starts on it</div>}
@@ -573,7 +659,7 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
                 </button>
               )}
               {!n && l.id !== "agents" && !(l.id === "done" && lanes.done.length) && <div className="is-empty">{l.id === "backlog" ? "Nothing waiting. Add one above." : l.id === "people" ? "Nothing for you to do." : "Nothing done lately."}</div>}
-            </div>
+            </div>}
           </section>
         );
       })}
@@ -594,7 +680,6 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
         }}
       >
         <PriorityIcon p={i.priority} />
-        <span className="is-key">{i.key}</span>
         <button
           type="button"
           className="is-st-btn"
@@ -640,19 +725,44 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
 
   const list = (
     <div className="is-list">
-      {sections.map((s) =>
-        s.items.length || (s.id === "todo" && cards.length) ? (
+      {sections.map((s) => {
+        const key = `${listBy}:${s.id}`;
+        const openAdd = addingAt === key;
+        const target: AddTarget = listBy === "status" ? { kind: "status", status: s.id as IssueStatus } : { kind: "who", who: s.id };
+        return s.items.length || (s.id === "todo" && cards.length) || openAdd ? (
           <section key={s.id} className="is-sec">
-            <button type="button" className="is-sec-head" onClick={() => setFolded((f) => ({ ...f, [s.id]: !f[s.id] }))} aria-expanded={!folded[s.id]}>
-              <span className={`chev ${folded[s.id] ? "" : "down"}`}>
-                <I.chevron />
-              </span>
-              {s.icon}
-              {s.title}
-              <span className="n">{s.items.length + (s.id === "todo" ? cards.length : 0)}</span>
-            </button>
+            <div className="is-sec-head">
+              <button type="button" className="is-sec-toggle" onClick={() => setFolded((f) => ({ ...f, [s.id]: !f[s.id] }))} aria-expanded={!folded[s.id]}>
+                <span className={`chev ${folded[s.id] ? "" : "down"}`}>
+                  <I.chevron />
+                </span>
+                {s.icon}
+                <span className="is-sec-title">{s.title}</span>
+                <span className="n">{s.items.length + (s.id === "todo" ? cards.length : 0)}</span>
+              </button>
+              <button
+                type="button"
+                className={`is-sec-add ${openAdd ? "on" : ""}`}
+                onClick={() => openInlineAdd(key, s.id)}
+                aria-label={`Add to ${s.title}`}
+                data-tip={`Add to ${s.title}`}
+              >
+                <I.plus />
+              </button>
+            </div>
             {!folded[s.id] && (
               <>
+                {openAdd && (
+                  <InlineAdd
+                    variant="row"
+                    placeholder={listBy === "who" && s.id === "agent" ? "Start an agent on…" : `Add to ${s.title}…`}
+                    submitLabel={listBy === "who" && s.id === "agent" ? "Start" : "Add"}
+                    agent={listBy === "who" && s.id === "agent"}
+                    group={groupOf(group)}
+                    onAdd={(t) => addAt(t, target, s.title)}
+                    onClose={() => setAddingAt(null)}
+                  />
+                )}
                 {s.items.map(row)}
                 {s.id === "todo" &&
                   cards.map((c) => (
@@ -680,38 +790,40 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
               </>
             )}
           </section>
-        ) : null,
-      )}
-      {!shown.length && !cards.length && data && <div className="is-empty big">{q ? `Nothing matches “${q}”.` : "No issues here yet. Add one above."}</div>}
+        ) : null;
+      })}
+      {!shown.length && !cards.length && data && <div className="is-empty big">{q ? `Nothing matches “${q}”.` : "Nothing here yet. Add a to-do above."}</div>}
     </div>
   );
 
   return (
-    <section className={`page issues-pg ${current ? "with-detail" : ""}`} aria-label="Issues">
+    <section ref={rootRef} className={`page issues-pg ${current ? "with-detail" : ""} ${side ? "beside" : ""}`} aria-label="To-dos">
       <header className="is-top">
-        <button type="button" className="page-back" onClick={onBack} data-tip="Back · esc">
-          <I.back />
-        </button>
-        <h1>Issues</h1>
+        {!side && <h1>To-dos</h1>}
         <span className="is-count">{counts.open} open</span>
-        <div className="seg is-seg" role="tablist" aria-label="View">
+        {!side && <div className="seg is-seg" role="tablist" aria-label="View">
           <button type="button" role="tab" aria-selected={view === "board"} className={view === "board" ? "on" : ""} onClick={() => setView("board")} data-tip="Board · V">
             Board
           </button>
           <button type="button" role="tab" aria-selected={view === "list"} className={view === "list" ? "on" : ""} onClick={() => setView("list")} data-tip="List · V">
             List
           </button>
-        </div>
+        </div>}
         {view === "list" && (
-          <select className="is-select" value={listBy} onChange={(e) => setListBy(e.target.value as "status" | "who")} aria-label="Group the list by">
-            <option value="status">By status</option>
-            <option value="who">By who</option>
-          </select>
+          <Select className="is-select" value={listBy} onChange={(v) => setListBy(v as "status" | "who")} ariaLabel="Group the list by" options={[{ value: "status", label: "By status" }, { value: "who", label: "By who" }]} />
         )}
         <span className="sp" />
+        {onBeside && (
+          <button type="button" className="btn sm is-beside" onClick={onBeside} data-tip="Show the to-dos beside the task instead · ⇧J">
+            <I.panel /> <span className="is-beside-lbl">Beside the task</span>
+          </button>
+        )}
+        <button type="button" className="is-new" onClick={() => addRef.current?.focus()} data-tip="New to-do · C">
+          <I.plus /> New to-do
+        </button>
         <label className="is-search">
           <I.search />
-          <input ref={searchRef} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search" aria-label="Search issues" />
+          <input ref={searchRef} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search" aria-label="Search to-dos" />
           {!q && <kbd>/</kbd>}
         </label>
         {multi && (
@@ -745,7 +857,7 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
                   api.importLinear().then(
                     (r) => {
                       setImporting(false);
-                      flash(r.added ? `Imported ${r.added} open issue${r.added === 1 ? "" : "s"} from Linear${r.groups.length ? ` into ${r.groups.join(", ")}` : ""}${r.skipped ? ` (${r.skipped} were here already)` : ""}.` : r.skipped ? "Every open Linear issue is here already." : "Linear has no open issues.");
+                      flash(r.added ? `Imported ${r.added} open to-do${r.added === 1 ? "" : "s"} from Linear${r.groups.length ? ` into ${r.groups.join(", ")}` : ""}${r.skipped ? ` (${r.skipped} were here already)` : ""}.` : r.skipped ? "Every open Linear item is here already." : "Linear has nothing open.");
                       load();
                     },
                     (e: Error) => {
@@ -764,7 +876,7 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
       <div className="is-filters" role="tablist" aria-label="Groups">
         <GroupChip on={group === "all"} onClick={() => setGroup("all")} label="All" />
         {groups.map((g) => (
-          <GroupChip key={g.id} on={group === g.id} onClick={() => setGroup(g.id)} label={g.name} color={g.color} tip={`${g.key}${g.shared ? (multi ? " · shared with the team" : "") : " · only you"}`} />
+          <GroupChip key={g.id} on={group === g.id} onClick={() => setGroup(g.id)} label={g.name} color={g.color} tip={g.shared ? (multi ? "Shared with the team" : g.name) : "Only you"} />
         ))}
         {(data?.issues ?? []).some((i) => !i.group) && <GroupChip on={group === "none"} onClick={() => setGroup("none")} label="No group" />}
         <NewGroup onDone={(g) => g && setGroup(g.id)} onError={flash} multi={multi} />
@@ -790,20 +902,6 @@ export function IssuesPage({ tasks, cardTasks, multi, onOpenTask, onTick, flash,
         )}
       </div>
       {groupsOpen && data && <GroupsPanel data={data} multi={multi} onClose={() => setGroupsOpen(false)} onReload={load} flash={flash} />}
-      {undo && (
-        <div className="is-undo" role="status">
-          {undo.text}
-          <button
-            type="button"
-            onClick={() => {
-              undo.run();
-              setUndo(null);
-            }}
-          >
-            Undo <kbd>Z</kbd>
-          </button>
-        </div>
-      )}
     </section>
   );
 }
@@ -861,7 +959,7 @@ function NewGroup({ onDone, onError, multi }: { onDone: (g: IssueGroup | null) =
     setOn(false);
     setName("");
     if (!n) return onDone(null);
-    api.addIssueGroup({ name: n }).then(onDone, (e: Error) => onError(e.message));
+    undoable(`Made the group “${n}”`, () => api.addIssueGroup({ name: n }), (g) => api.deleteIssueGroup(g.id).then(reloadTodos)).then(onDone, (e: Error) => onError(e.message));
   };
   return (
     <input
@@ -872,7 +970,11 @@ function NewGroup({ onDone, onError, multi }: { onDone: (g: IssueGroup | null) =
       onChange={(e) => setName(e.target.value)}
       onBlur={save}
       onKeyDown={(e) => {
-        if (e.key === "Enter") save();
+        if (e.key === "Enter") {
+          // Handled here: the app must not also take this Enter (it would open a reply box behind this page).
+          e.preventDefault();
+          save();
+        }
         if (e.key === "Escape") {
           e.stopPropagation();
           setOn(false);
@@ -897,8 +999,8 @@ function QuickAdd({ inputRef, onAdd, groupName }: { inputRef: React.RefObject<HT
         ref={inputRef}
         value={v}
         onChange={(e) => setV(e.target.value)}
-        placeholder={`New issue${groupName ? ` in ${groupName}` : ""}… an agent names, files and labels it`}
-        aria-label="New issue"
+        placeholder={`New to-do${groupName ? ` in ${groupName}` : ""}… we sort and tag it for you`}
+        aria-label="New to-do"
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             e.preventDefault();
@@ -908,8 +1010,8 @@ function QuickAdd({ inputRef, onAdd, groupName }: { inputRef: React.RefObject<HT
       />
       {v.trim() ? (
         <span className="is-add-acts">
-          <button type="button" onClick={() => go("backlog")} data-tip="To the backlog · ↵">
-            Backlog <kbd>↵</kbd>
+          <button type="button" onClick={() => go("backlog")} data-tip="To the inbox · ↵">
+            Inbox <kbd>↵</kbd>
           </button>
           <button type="button" onClick={() => go("me")} data-tip="I do it · ⇧↵">
             I do it <kbd>⇧↵</kbd>
@@ -921,6 +1023,92 @@ function QuickAdd({ inputRef, onAdd, groupName }: { inputRef: React.RefObject<HT
       ) : (
         <kbd className="is-add-key">C</kbd>
       )}
+    </div>
+  );
+}
+
+/** Inline composer opened from a column's or list section's top-right + button. */
+function InlineAdd({
+  variant,
+  placeholder,
+  submitLabel,
+  agent,
+  group,
+  onAdd,
+  onClose,
+}: {
+  variant: "card" | "row";
+  placeholder: string;
+  submitLabel: string;
+  agent?: boolean;
+  group?: IssueGroup;
+  onAdd: (title: string) => void;
+  onClose: () => void;
+}) {
+  const [v, setV] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  const submit = () => {
+    const t = v.trim();
+    if (!t) return;
+    onAdd(t);
+    setV("");
+    if (agent) onClose();
+    else inputRef.current?.focus();
+  };
+  return (
+    <div className={`is-inline-add ${variant}`}>
+      {variant === "card" && group && (
+        <div className="is-inline-add-group">
+          <span className="is-gdot" style={{ background: group.color }} />
+          {group.name}
+        </div>
+      )}
+      <div className="is-inline-add-main">
+        <input
+          ref={inputRef}
+          autoFocus
+          value={v}
+          placeholder={placeholder}
+          aria-label={placeholder}
+          onChange={(e) => setV(e.target.value)}
+          onBlur={(e) => {
+            if (!v.trim() && !e.currentTarget.closest(".is-inline-add")?.contains(e.relatedTarget as Node | null)) onClose();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              submit();
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              e.stopPropagation();
+              onClose();
+            }
+          }}
+        />
+        <span className="is-inline-add-acts">
+          <button
+            type="button"
+            className={agent ? "primary" : "save"}
+            disabled={!v.trim()}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={submit}
+          >
+            {agent && <I.play />}
+            {submitLabel}
+          </button>
+          <button
+            type="button"
+            className="cancel"
+            aria-label="Cancel"
+            data-tip="Cancel · esc"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onClose}
+          >
+            <I.close />
+          </button>
+        </span>
+      </div>
     </div>
   );
 }
@@ -948,7 +1136,7 @@ function Detail({
   onDelete: () => void;
   onClose: () => void;
   onReload: () => void;
-  flash: (m: string) => void;
+  flash: (m: string, o?: { undo?: boolean }) => void;
 }) {
   const [title, setTitle] = useState(i.text);
   const [notes, setNotes] = useState(i.notes ?? "");
@@ -975,12 +1163,11 @@ function Detail({
   };
   const live = task && task.status !== "archived";
   return (
-    <aside className="is-detail" aria-label={`Issue ${i.key}`}>
+    <aside className="is-detail" aria-label="To-do">
       <header className="is-d-top">
         {g && <span className="is-gdot" style={{ background: g.color }} />}
         <span className="is-d-crumb">
-          {g ? `${g.name} › ` : ""}
-          {i.key}
+          {g ? g.name : "No group"}
         </span>
         <span className="sp" />
         {i.ext?.url && (
@@ -1013,46 +1200,33 @@ function Detail({
         <textarea className="is-d-notes" value={notes} placeholder="Add notes…" onChange={(e) => setNotes(e.target.value)} onBlur={() => notes !== (i.notes ?? "") && void onEdit({ notes })} aria-label="Notes" />
         <div className="is-props">
           <Prop label="Status">
+            <span className="is-pick">
             <StatusIcon s={i.status} />
-            <select value={i.status} onChange={(e) => void onEdit({ status: e.target.value as IssueStatus })} aria-label="Status">
-              {STATUS_ORDER.map((s) => (
-                <option key={s} value={s}>
-                  {STATUS_NAMES[s]}
-                </option>
-              ))}
-            </select>
+            <Select value={i.status} onChange={(v) => void onEdit({ status: v as IssueStatus })} ariaLabel="Status" options={STATUS_ORDER.map((s) => ({ value: s, label: STATUS_NAMES[s] }))} />
+            </span>
           </Prop>
           <Prop label="Who">
+            <span className="is-pick">
             <Avatar who={i.assignee} people={data.people} task={task} />
-            <select
+            <Select
               value={i.assignee ?? ""}
-              onChange={(e) => {
-                const v = e.target.value;
+              onChange={(v) => {
                 if (v === "agent") return onAgent();
                 void onEdit({ assignee: v || null, ...(v && i.status === "backlog" ? { status: "todo" as const } : {}) });
               }}
-              aria-label="Who does it"
-            >
-              <option value="">Nobody yet</option>
-              {data.people.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.id === data.me ? "You" : p.name}
-                </option>
-              ))}
-              <option value="agent">An agent</option>
-            </select>
+              ariaLabel="Who does it"
+              options={[{ value: "", label: "Nobody yet" }, ...data.people.map((p) => ({ value: p.id, label: p.id === data.me ? "You" : p.name })), { value: "agent", label: "An agent" }]}
+            />
+            </span>
           </Prop>
           <Prop label="Priority">
+            <span className="is-pick">
             <PriorityIcon p={i.priority} />
-            <select value={i.priority} onChange={(e) => void onEdit({ priority: Number(e.target.value) })} aria-label="Priority">
-              {[1, 2, 3, 4, 0].map((p) => (
-                <option key={p} value={p}>
-                  {PRIORITY_NAMES[p]}
-                </option>
-              ))}
-            </select>
+            <Select value={String(i.priority)} onChange={(v) => void onEdit({ priority: Number(v) })} ariaLabel="Priority" options={[1, 2, 3, 4, 0].map((p) => ({ value: String(p), label: PRIORITY_NAMES[p] }))} />
+            </span>
           </Prop>
           <Prop label="Group">
+            <span className="is-pick">
             {g && <span className="is-gdot" style={{ background: g.color }} />}
             {newGroup ? (
               <input
@@ -1063,7 +1237,7 @@ function Detail({
                   setNewGroup(false);
                   const n = e.target.value.trim();
                   if (n)
-                    api.addIssueGroup({ name: n }).then(
+                    undoable(`Made the group “${n}”`, () => api.addIssueGroup({ name: n }), (g) => api.deleteIssueGroup(g.id).then(reloadTodos)).then(
                       (ng) => {
                         onReload();
                         void onEdit({ group: ng.id });
@@ -1072,7 +1246,7 @@ function Detail({
                     );
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                  if (e.key === "Enter") (e.preventDefault(), (e.target as HTMLInputElement).blur());
                   if (e.key === "Escape") {
                     e.stopPropagation();
                     setNewGroup(false);
@@ -1080,25 +1254,19 @@ function Detail({
                 }}
               />
             ) : (
-              <select
+              <Select
                 value={i.group ?? ""}
-                onChange={(e) => {
-                  if (e.target.value === "+new") return setNewGroup(true);
-                  void onEdit({ group: e.target.value || null });
+                onChange={(v) => {
+                  if (v === "+new") return setNewGroup(true);
+                  void onEdit({ group: v || null });
                 }}
-                aria-label="Group"
-              >
-                <option value="">No group</option>
-                {data.groups.map((x) => (
-                  <option key={x.id} value={x.id}>
-                    {x.name}
-                  </option>
-                ))}
-                <option value="+new">New group…</option>
-              </select>
+                ariaLabel="Group"
+                options={[{ value: "", label: "No group" }, ...data.groups.map((x) => ({ value: x.id, label: x.name })), { value: "+new", label: "New group…" }]}
+              />
             )}
+            </span>
           </Prop>
-          <Prop label="Labels" wrap>
+          <Prop label="Tags" wrap>
             {i.labels.map((l) => (
               <span key={l} className="is-lbl removable">
                 <i style={{ background: data.labels.find((x) => x.name === l)?.color ?? "var(--ink-disabled)" }} />
@@ -1112,7 +1280,7 @@ function Detail({
               className="is-inline-input small"
               list="is-labels"
               value={label}
-              placeholder="+ label"
+              placeholder="+ tag"
               onChange={(e) => setLabel(e.target.value)}
               onBlur={addLabel}
               onKeyDown={(e) => {
@@ -1123,7 +1291,7 @@ function Detail({
                   (e.target as HTMLInputElement).blur();
                 }
               }}
-              aria-label="Add a label"
+              aria-label="Add a tag"
             />
             <datalist id="is-labels">
               {data.labels.filter((l) => !i.labels.includes(l.name)).map((l) => (
@@ -1168,7 +1336,7 @@ function Detail({
                 <AgentState task={task} />
               </div>
               <p>{task.now?.text && (task.busy || task.status === "working") ? task.now.text : task.title}</p>
-              <button type="button" className="btn" onClick={() => onOpenTask(task)}>
+              <button type="button" className="btn sm" onClick={() => onOpenTask(task)}>
                 Open the session
               </button>
             </>
@@ -1176,7 +1344,7 @@ function Detail({
             <>
               <div className="is-session-head">{STATUS_NAMES[i.status]}</div>
               {task && (
-                <button type="button" className="btn" onClick={() => onOpenTask(task)}>
+                <button type="button" className="btn sm" onClick={() => onOpenTask(task)}>
                   Open its session
                 </button>
               )}
@@ -1186,9 +1354,9 @@ function Detail({
               <div className="is-session-head">
                 <I.play /> Start with an agent
               </div>
-              <p>An agent works on it in a new session: the issue moves to In progress and shows its state here, live.</p>
+              <p>An agent works on it in a new chat. The to-do moves to Doing and you see here what the agent is doing.</p>
               <textarea className="is-agent-note" value={note} placeholder="Anything to add for the agent? (optional)" onChange={(e) => setNote(e.target.value)} rows={2} />
-              <button type="button" className="btn primary" onClick={() => onAgent(note.trim() || undefined)} data-tip="A">
+              <button type="button" className="btn sm primary" onClick={() => onAgent(note.trim() || undefined)} data-tip="A">
                 <I.play /> Start with an agent
               </button>
             </>
@@ -1232,8 +1400,25 @@ function ago(at: number): string {
 }
 
 /** Groups: rename, colour, key, shared with the team or only me, remove. A panel on the page, no dialog. */
-function GroupsPanel({ data, multi, onClose, onReload, flash }: { data: IssueList; multi: boolean; onClose: () => void; onReload: () => void; flash: (m: string) => void }) {
-  const save = (g: IssueGroup, f: { name?: string; color?: string; shared?: boolean; key?: string }) => api.editIssueGroup(g.id, f).then(onReload, (e: Error) => flash(e.message));
+function GroupsPanel({ data, multi, onClose, onReload, flash }: { data: IssueList; multi: boolean; onClose: () => void; onReload: () => void; flash: (m: string, o?: { undo?: boolean }) => void }) {
+  const save = (g: IssueGroup, f: { name?: string; color?: string; shared?: boolean; key?: string }) => {
+    const back: typeof f = {};
+    for (const k of Object.keys(f) as (keyof typeof f)[]) (back as Record<string, unknown>)[k] = g[k];
+    return undoable(f.name !== undefined && f.name !== g.name ? `Renamed the group “${g.name}”` : `Changed the group “${g.name}”`, () => api.editIssueGroup(g.id, f), () => api.editIssueGroup(g.id, back).then(reloadTodos)).then(onReload, (e: Error) => flash(e.message));
+  };
+  // Removing a group: its to-dos stay, without a group. Undo makes it again (a new id) and puts them back in it.
+  const removeGroup = (g: IssueGroup) => {
+    const members = data.issues.filter((i) => i.group === g.id).map((i) => i.id);
+    return undoable(
+      `Removed the group “${g.name}”`,
+      () => api.deleteIssueGroup(g.id),
+      async () => {
+        const n = await api.addIssueGroup({ name: g.name, color: g.color, shared: g.shared, key: g.key });
+        await Promise.all(members.map((id) => api.editIssue(id, { group: n.id })));
+        reloadTodos();
+      },
+    ).then(() => (onReload(), flash(`Removed the group “${g.name}”`, { undo: true })), (e: Error) => flash(e.message));
+  };
   return (
     <div className="is-groups" role="region" aria-label="Groups">
       <header>
@@ -1252,14 +1437,13 @@ function GroupsPanel({ data, multi, onClose, onReload, flash }: { data: IssueLis
             ))}
           </span>
           <input className="is-inline-input" defaultValue={g.name} aria-label="Name" onBlur={(e) => e.target.value.trim() && e.target.value.trim() !== g.name && void save(g, { name: e.target.value })} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
-          <input className="is-inline-input key" defaultValue={g.key} aria-label="Key" maxLength={6} onBlur={(e) => e.target.value.trim().toUpperCase() !== g.key && void save(g, { key: e.target.value.trim().toUpperCase() })} onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />
           {multi && (
             <label className="is-share">
               <input type="checkbox" checked={g.shared} onChange={(e) => void save(g, { shared: e.target.checked })} /> Shared
             </label>
           )}
           <span className="n">{data.issues.filter((i) => i.group === g.id && i.status !== "done" && i.status !== "canceled").length} open</span>
-          <button type="button" className="icon-btn" aria-label={`Remove ${g.name}`} data-tip="Remove the group (its issues stay)" onClick={() => api.deleteIssueGroup(g.id).then(onReload, (e: Error) => flash(e.message))}>
+          <button type="button" className="icon-btn" aria-label={`Remove ${g.name}`} data-tip="Remove the group (its to-dos stay)" onClick={() => void removeGroup(g)}>
             <I.trash />
           </button>
         </div>

@@ -1,6 +1,7 @@
 package dev.taskdesk.mobile.api
 
 import dev.taskdesk.mobile.ErrorLog
+import dev.taskdesk.mobile.MeshNode
 import dev.taskdesk.mobile.Pairing
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -46,9 +47,22 @@ class Api(private val pairing: Pairing) {
         sendRaw(path, method, body?.let { encode(it).toString().toRequestBody(JSON_TYPE) } ?: if (method == "POST") "{}".toRequestBody(JSON_TYPE) else null, client = if (long) pairClient else null)
 
     /** The authorized request for a file the agent made or saved (`/media?path=`) or a voice recording (`/media?voice=`). */
-    fun mediaRequest(query: String, value: String): Request =
-        Request.Builder().url(pairing.baseUrl.toHttpUrl().newBuilder().addPathSegment("media").addQueryParameter(query, value).build())
-            .header("Authorization", "Bearer ${pairing.token}").build()
+    suspend fun mediaRequest(query: String, value: String): Request =
+        Request.Builder().url(base().toHttpUrl().newBuilder().addPathSegment("media").addQueryParameter(query, value).build())
+            .authorized().build()
+
+    /**
+     * Where the phone listener is: its tailnet address, or on the Taskdesk network the node's local proxy
+     * (http://127.0.0.1:<port>, started when it is not running; MeshNode).
+     */
+    private suspend fun base(): String = pairing.mesh?.let { MeshNode.base(it) } ?: pairing.baseUrl
+
+    /** The pairing token, and on the Taskdesk network the node's secret (the proxy refuses a request without it). */
+    private fun Request.Builder.authorized(): Request.Builder {
+        header("Authorization", "Bearer ${pairing.token}")
+        pairing.mesh?.let { m -> MeshNode.secretFor(m)?.let { header(MeshNode.HEADER, it) } }
+        return this
+    }
 
     private suspend fun send(path: String, method: String = "GET", body: Map<String, Any?>? = null): String =
         sendRaw(path, method, body?.let { encode(it).toString().toRequestBody(JSON_TYPE) })
@@ -58,9 +72,29 @@ class Api(private val pairing: Pairing) {
             val text = body?.takeIf { it.contentType()?.subtype == "json" }?.let { b -> okio.Buffer().also { b.writeTo(it) }.readUtf8() }
             return@withContext dev.taskdesk.mobile.Demo.handle(path, method, text)
         }
-        val b = Request.Builder().url(pairing.baseUrl + path).header("Authorization", "Bearer ${pairing.token}").method(method, body)
+        val http = client ?: if (slow) slowClient else Api.client
+        val mesh = pairing.mesh
         try {
-            (client ?: if (slow) slowClient else Api.client).newCall(b.build()).execute().use { r ->
+            val once = suspend {
+                val b = Request.Builder().url(base() + path).authorized().method(method, body)
+                http.newCall(b.build()).execute()
+            }
+            // The Taskdesk network: no answer through the node (502: its proxy did not reach the server; or no answer
+            // at all) may be a node that hangs on a network the phone has left. It starts again (MeshNode.restart);
+            // a read goes out once more over the new one, a change never (it may have reached the server).
+            val first = try { once() } catch (e: IOException) {
+                if (mesh == null) throw e
+                ErrorLog.add("$method ${path.substringBefore('?')}: no answer over the Taskdesk network (${e.javaClass.simpleName})")
+                MeshNode.restart(mesh, "a request got no answer")
+                if (method != "GET") throw e
+                once()
+            }
+            val res = if (first.code == 502 && mesh != null) {
+                ErrorLog.add("$method ${path.substringBefore('?')}: HTTP 502 from the Taskdesk network")
+                MeshNode.restart(mesh, "a request got no answer")
+                if (method == "GET") { first.close(); once() } else first
+            } else first
+            res.use { r ->
                 val text = r.body?.string().orEmpty()
                 if (!r.isSuccessful) {
                     val msg = runCatching { json.parseToJsonElement(text).jsonObject["error"]?.jsonPrimitive?.content }.getOrNull()
@@ -72,7 +106,7 @@ class Api(private val pairing: Pairing) {
         } catch (e: IOException) {
             // Not the message: it can name the host.
             ErrorLog.add("$method ${path.substringBefore('?')}: no answer (${e.javaClass.simpleName})")
-            throw ApiException(0, "Cannot reach your Taskdesk. Is Tailscale on? (${e.message})")
+            throw ApiException(0, if (pairing.mesh != null) "Cannot reach your Taskdesk over the Taskdesk network. (${e.message})" else "Cannot reach your Taskdesk. Is Tailscale on? (${e.message})")
         }
     }
 
@@ -82,6 +116,12 @@ class Api(private val pairing: Pairing) {
 
     suspend fun folders(): List<Folder> = json.decodeFromString(ListSerializer(Folder.serializer()), send("/api/folders"))
     suspend fun places(): List<Place> = json.decodeFromString(ListSerializer(Place.serializer()), send("/api/places"))
+
+    // The Taskdesk network (server/routes/mesh.ts): the person's devices, a one-time code for a new one, removing one.
+    suspend fun mesh(): MeshPage = json.decodeFromString(MeshPage.serializer(), send("/api/mesh"))
+    /** `kind`: "desktop" (a code to paste into the desktop app) or "phone" (a QR code another phone app scans). */
+    suspend fun meshJoin(kind: String): MeshJoin = json.decodeFromString(MeshJoin.serializer(), send("/api/mesh/join", "POST", mapOf("kind" to kind)))
+    suspend fun meshRemove(id: String) { send("/api/mesh/devices/$id", "DELETE") }
 
     /** A reply: `continue` lets the agent go on (the task goes back to Working). `askId`: the card it answers.
      *  `voice`: a recording from `voice()`; `text` is then only the typed part (may be empty). */
@@ -98,6 +138,20 @@ class Api(private val pairing: Pairing) {
     /** `refresh`: the server asks Claude for every account's numbers now instead of showing the last ones (Refresh). */
     suspend fun accounts(refresh: Boolean = false): List<AccountUsage> =
         json.decodeFromString(ListSerializer(AccountUsage.serializer()), sendRaw(if (refresh) "/api/accounts?refresh=1" else "/api/accounts", "GET", null, slow = refresh))
+    /** Adding a Claude account on a shared server (accounts.ts `startAddAccount`, the web's AddAccount in Team.tsx):
+     *  start with its email, ask for the state until Claude's sign-in link is there, then send the code that page shows. */
+    suspend fun addAccount(email: String): AddAccountFlow = json.decodeFromString(AddAccountFlow.serializer(), send("/api/accounts/add", "POST", mapOf("email" to email)))
+    suspend fun addAccountStatus(id: String): AddAccountFlow = json.decodeFromString(AddAccountFlow.serializer(), send("/api/accounts/add/${enc(id)}", "POST", emptyMap()))
+    suspend fun addAccountCode(id: String, code: String): AddAccountFlow =
+        json.decodeFromString(AddAccountFlow.serializer(), sendRaw("/api/accounts/add/${enc(id)}/code", "POST", encode(mapOf("code" to code)).toString().toRequestBody(JSON_TYPE), slow = true))
+    suspend fun addAccountCancel(id: String) { send("/api/accounts/add/${enc(id)}/cancel", "POST", emptyMap()) }
+    /** The first provider of a fixed kind with its default address and key name (the route's `addsDefault`). */
+    suspend fun addProvider(kind: String): ProviderUsage =
+        json.decodeFromString(ProviderUsage.serializer(), sendRaw("/api/providers", "POST", encode(mapOf("kind" to kind)).toString().toRequestBody(JSON_TYPE), slow = true))
+    /** The person's own key for a provider on a shared server (the token store; never sent back). */
+    suspend fun setProviderKey(id: String, value: String): ProviderUsage =
+        json.decodeFromString(ProviderUsage.serializer(), sendRaw("/api/providers/${enc(id)}/key", "POST", encode(mapOf("value" to value)).toString().toRequestBody(JSON_TYPE), slow = true))
+    private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
     /** Settings › Usage of the web (read only); slow client: the server asks the vendors for the plans first. */
     suspend fun usage(days: Int): UsageSummary = json.decodeFromString(UsageSummary.serializer(), sendRaw("/api/usage?days=$days", "GET", null, slow = true))
     suspend fun bots(): List<BotStats> = json.decodeFromString(ListSerializer(BotStats.serializer()), send("/api/bots"))
@@ -110,6 +164,13 @@ class Api(private val pairing: Pairing) {
      *  for one of a done card. `note`: the person's own text along with it. */
     suspend fun todoTask(todo: Map<String, Any?>, note: String? = null): TaskItem =
         json.decodeFromString(TaskItem.serializer(), send("/api/tasks", "POST", buildMap { put("todo", todo); if (!note.isNullOrBlank()) put("prompt", note.trim()) }))
+
+    /** The issue tracker (server/routes/issues.ts). A server without it answers 404 (or the listener 403). */
+    suspend fun issues(): IssueList = json.decodeFromString(IssueList.serializer(), send("/api/issues"))
+    /** `tidy`: a quick add without group or labels; a small model names, files and labels it (the web's quick add). */
+    suspend fun addIssue(body: Map<String, Any?>): Issue = json.decodeFromString(Issue.serializer(), send("/api/issues", "POST", body))
+    suspend fun editIssue(key: String, body: Map<String, Any?>): Issue =
+        json.decodeFromString(Issue.serializer(), send("/api/issues/" + java.net.URLEncoder.encode(key, "UTF-8"), "POST", body))
 
     suspend fun setWorkingChip(on: Boolean): Boolean = json.decodeFromString(Switch.serializer(), send("/api/settings/working-chip", "POST", mapOf("on" to on))).on
     suspend fun setVoice(on: Boolean): Boolean = json.decodeFromString(Switch.serializer(), send("/api/settings/voice", "POST", mapOf("on" to on))).on
@@ -144,7 +205,7 @@ class Api(private val pairing: Pairing) {
     }
 
     /** A task action of the phone listener's allowlist (server/mobile.ts TASK_ACTIONS): next, todo, explain, archive,
-     *  unarchive, remind, unremind, stop, resume, rename, card-command. */
+     *  unarchive, remind, unremind, stop, resume, rename, priority, card-command. */
     suspend fun action(id: String, name: String, body: Map<String, Any?> = emptyMap()) {
         send("/api/tasks/$id/$name", "POST", body)
     }
@@ -174,9 +235,9 @@ class Api(private val pairing: Pairing) {
     }
 
     /** The live view's WebSocket for a ticket path, with the pairing token (the listener checks it like every call). */
-    fun liveSocketRequest(path: String): Request {
+    suspend fun liveSocketRequest(path: String): Request {
         // OkHttp's WebSocket takes the http(s) address and upgrades it.
-        return Request.Builder().url(pairing.baseUrl + path).header("Authorization", "Bearer ${pairing.token}").build()
+        return Request.Builder().url(base() + path).authorized().build()
     }
 
     /** The phone's FCM token (server push.ts registerPhone, platform "fcm"), with what the server needs to reach a public

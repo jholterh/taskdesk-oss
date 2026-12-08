@@ -1,4 +1,5 @@
 // Tasks and their chat events, kept as plain files in ~/.taskdesk.
+import { promptTitle } from './firsttitle.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,9 +11,12 @@ import { openApproval, type Approval } from './approval.ts';
 import type { Bot } from './bots.ts';
 import type { JobLast, WorkItem } from './worklist.ts';
 import { EDIT_TOOLS, gitOf } from './gitplace.ts';
-import { applyPlan, doneTodosOf, isPlanTool, nowOf, openTodosOf, type PlanItem } from './now.ts';
+import { doneTodosOf, isPlanTool, nowOf, openTodosOf, planOf, type PlanItem } from './now.ts';
+
+import type { SessionCommand } from '../web/slash.ts';
 
 export const DATA_DIR = process.env.TASKDESK_DATA ?? path.join(os.homedir(), '.taskdesk');
+import type { Reaction } from '../web/reactions.ts';
 const TASKS_FILE = path.join(DATA_DIR, 'tasks.json');
 const EVENTS_DIR = path.join(DATA_DIR, 'events');
 fs.mkdirSync(EVENTS_DIR, { recursive: true });
@@ -40,8 +44,9 @@ export type Task = {
   sessionProvider?: string | null;
   /** An incognito task (incognito.ts): its agent runs in a box of its own and knows nothing of the person or this server. */
   incognito?: boolean;
-  /** The person's chat from a messenger (whatsapp.ts): what the agent writes in this task goes there too. */
-  channel?: 'whatsapp';
+  /** 'whatsapp': the assistant chat (channels.ts). 'inbox': one conversation's own session in the Inbox (inbox.ts);
+   *  both stay out of the task lists. */
+  channel?: 'whatsapp' | 'inbox';
   /** The task "Fix it" on the disk/memory/CPU notice started (routes/system.ts): the notice opens it instead of starting another. */
   systemFix?: boolean;
   /** Where the agent runs (places.ts); missing = this Mac. */
@@ -49,6 +54,10 @@ export type Task = {
   /** The person's own context window for this task (tokens, e.g. 1M): the session compacts only near it. Missing = the
    *  default (COMPACT_WINDOW in env.ts, 400k). Set with the `context` action (⇧K); applies from the next turn. */
   contextWindow?: number;
+  /** A priority task (`priority` action, ⇧X): pinned at the top of its list, its cards drop in as a pop-up over other
+   *  tasks (web/Peek.tsx) and push as time-sensitive. `until` ends it by itself (null: until turned off); see
+   *  `isPriority` in web/priority.ts. */
+  priority?: { at: number; until: number | null } | null;
   /** What the session's last request sent to the model (tokens: system prompt, tools, memory and the messages), as
    *  the API reported it. The panel shows it next to the window; a compaction resets it to the summary's size. */
   contextUsed?: number;
@@ -62,6 +71,8 @@ export type Task = {
   /** Multiplayer: who handed this task over to its owner, and its folder then. Its next turn starts a new session as
    *  the new owner's user, with the conversation so far (runner.ts); then it is cleared. */
   ownerFrom?: { person: string; cwd: string } | null;
+  /** Claude Code could not resume the session: the next turn starts a new one with a handover (runner.ts). */
+  lostSession?: boolean | null;
   status: Status;
   busy: boolean;
   pending: Pending;
@@ -76,6 +87,12 @@ export type Task = {
   /** When the task was last archived (the Archived list sorts by it); absent while it is not archived. */
   archivedAt?: number;
   queue: { text: string; mode: 'wait' | 'continue' }[];
+  /** Server: the session went on in its unit's relay while the service restarted (`detach` in runner.ts); the next
+   *  start attaches again from `offset` (recover). `pending`: Claude Code's requests no service answered yet; `run`:
+   *  the turn's state (runner.ts RunSnap); `init`: Claude Code's answer to the SDK's first `initialize` (relaychild.ts).
+   *  A Codex or agy turn: `engine` (runner.ts EngineSnap) and `token`, the task's MCP token its CLI still sends.
+   *  Cleared once read. */
+  relay?: { unit: string; offset: number; pending: string[]; at: number; init?: unknown; run: Record<string, unknown>; engine?: Record<string, unknown>; token?: string } | null;
   /** Taskdesk's notes for the agent's next turn (streams.ts: a part was split off while it was idle). */
   notes?: string[];
   lastMode: 'wait' | 'continue';
@@ -83,6 +100,8 @@ export type Task = {
   chrome?: boolean;
   /** The connectors (MCP servers) of the last Claude session and the folder rule that chose them (rule null = default). */
   mcp?: { rule: string | null; limited: boolean; servers: { name: string; status: string }[] } | null;
+  /** The slash commands of the task's Claude Code session (web/slash.ts): the reply box's "/" menu. */
+  commands?: SessionCommand[];
   /** Set while the task waits for the usage limit (pending 'limit'). */
   limitResetsAt?: number | null;
   /** The Claude model this task ran on before it moved to another provider because of a usage limit: it goes back to
@@ -152,7 +171,7 @@ export type Task = {
 };
 
 /** What an activity row says happened (its icon). */
-export type Act = 'split' | 'kept' | 'merge' | 'closed' | 'account' | 'provider' | 'place' | 'schedule' | 'unschedule' | 'remind' | 'unremind' | 'reminded' | 'archive' | 'unarchive' | 'reply' | 'stop' | 'resume' | 'rename' | 'access' | 'report';
+export type Act = 'split' | 'kept' | 'merge' | 'closed' | 'account' | 'provider' | 'place' | 'schedule' | 'unschedule' | 'remind' | 'unremind' | 'reminded' | 'archive' | 'unarchive' | 'reply' | 'stop' | 'resume' | 'rename' | 'access' | 'report' | 'priority' | 'page' | 'widget';
 
 export type CreatedBy = { kind: 'person'; person: string } | { kind: 'agent'; taskId: string } | { kind: 'workflow'; taskId: string };
 
@@ -200,7 +219,8 @@ export type Command = { label: string; command: string; cwd?: string; secret?: b
 /** An option of a question card. `kind: 'remind'`: a reminder the agent suggests (`at`: when, see remindAtOf in
  *  web/when.ts); picking it hides the task until then, and `reply`, if set, goes to the agent when it is due. `title`:
  *  the task's new title while it waits in Later (why to look at it again; laterTitle in runner.ts writes one without). */
-export type Option = { label: string; reply?: string; description?: string; kind?: 'remind'; at?: string; title?: string };
+/** `more`: a rare choice of a "Taskdesk suggests" card; the web shows it in the card's ⋯ menu (its key 1–9 still works). */
+export type Option = { label: string; reply?: string; description?: string; kind?: 'remind'; at?: string; title?: string; more?: boolean };
 /** A button on the done card: "here" sends `reply` to this session; "new" archives this task and starts a new one with
  *  `prompt`; "remind" hides the task until `at` and then brings it back (and sends `reply` to the agent, if set), with
  *  `title` as the task's title while it waits (see Option). */
@@ -230,12 +250,12 @@ export type SessionRef = { uuid?: string; parentUuid?: string | null; sessionId?
 
 /** `hidden`: the person rewound the conversation to before this event, or cancelled this queued message. Hidden events
  *  stay in the file but getEvents leaves them out. */
-export type ChatEvent = { id: string; at: number; hidden?: 'rewound' | 'cancelled' } & (
+export type ChatEvent = { id: string; at: number; hidden?: 'rewound' | 'cancelled'; /** emoji reactions (web/reactions.ts) */ reactions?: Reaction[] } & (
   /** Events written before multiplayer say `by: 'tim'` for 'person'; getEvents reads them through normalizeEvent. */
   | ({ kind: 'user'; text: string; by: UserBy; mode: 'wait' | 'continue'; person?: string; fromTask?: string; fromOwner?: string; hop?: number; /** an "Explain this option" click (asks.ts explainText): answers no card */ explain?: boolean; /** the turn it started only answered a question (runner.ts: asked): the open done card stays, as after an Explain */ asks?: boolean; /** a voice message (voice.ts): text is the typed part plus the transcript once it is ready */ voice?: VoiceMeta } & SessionRef)
   | { kind: 'assistant'; text: string }
   | { kind: 'tool'; name: string; summary: string; input: string; result?: string; isError?: boolean; file?: string; added?: number; removed?: number; /** edits: the branch the file's checkout was on at the edit (null: detached or unknown; streams.ts) */ branch?: string | null }
-  | { kind: 'ask'; question: string; context?: string; options: Option[]; /** the person may tick several options and send them together (else one choice) */ multi?: boolean; /** the card asks for a written answer: a text field first, options below as suggestions */ input?: { placeholder?: string }; links: Link[]; commands: Command[]; media?: string[]; answered?: boolean; /** server mode: a sign-in page for the live view */ browser?: string; /** a passkey OK on a page of another site, opened in-app (approval.ts) */ approval?: Approval; proposal?: Proposal; /** ask_user: the orchestrator still decides whether it answers in the person's place; not shown as waiting yet */ deciding?: boolean; /** The agent closed it because it no longer applies (close_question, a done report): why */ closed?: string; /** Mac commands approved but not done: index → queued (waits for the Mac) or running */ mac?: Record<number, { state: 'queued' | 'running'; by: string }>; /** Put up by a fresh scheduled run (WorkflowJob.fresh): its session; an answer goes on there (Task.freshCards) */ freshSession?: string }
+  | { kind: 'ask'; question: string; context?: string; options: Option[]; /** the person may tick several options and send them together (else one choice) */ multi?: boolean; /** more questions on the same card, one page each (web/multiask.ts) */ more?: { question: string; options: Option[]; multi?: boolean }[]; /** a small next-step box: one action and Not now (ask_user `offer`) */ offer?: boolean; /** the card asks for a written answer: a text field first, options below as suggestions */ input?: { placeholder?: string }; links: Link[]; commands: Command[]; media?: string[]; answered?: boolean; /** server mode: a sign-in page for the live view */ browser?: string; /** a passkey OK on a page of another site, opened in-app (approval.ts) */ approval?: Approval; proposal?: Proposal; /** ask_user: the orchestrator still decides whether it answers in the person's place; not shown as waiting yet */ deciding?: boolean; /** The agent closed it because it no longer applies (close_question, a done report): why */ closed?: string; /** Mac commands approved but not done: index → queued (waits for the Mac) or running */ mac?: Record<number, { state: 'queued' | 'running'; by: string }>; /** Put up by a fresh scheduled run (WorkflowJob.fresh): its session; an answer goes on there (Task.freshCards) */ freshSession?: string }
   | { kind: 'done'; summary: string; links: Link[]; media?: string[]; nextSteps?: NextStep[]; todos?: Todo[]; chosen?: number; /** Several next steps picked at once (chosen is the first of them). */ chosenMany?: number[]; newTaskIds?: string[]; newTaskId?: string }
   | { kind: 'orchestrator'; action: 'continue' | 'answer' | 'escalate'; text: string; reason?: string }
   /** `askId`/`index`: the question card and the command on it that this run belongs to. */
@@ -247,7 +267,7 @@ export type ChatEvent = { id: string; at: number; hidden?: 'rewound' | 'cancelle
   | { kind: 'compact'; summary?: string; before: number; after?: number; trigger: 'manual' | 'auto' }
   /** Something done to the task without a chat message (activity.ts): a quiet one-line row. `ref`: the other task it
    *  names (a split, a merge, the task whose agent did it); `who`: who did it, when it was not the task's own agent. */
-  | { kind: 'activity'; act: Act; text: string; ref?: { id: string; title: string }; who?: string }
+  | { kind: 'activity'; act: Act; text: string; ref?: { id: string; title: string }; who?: string; url?: string; label?: string; where?: 'preview' | 'browser'; title?: string; html?: string; folded?: boolean }
   | { kind: 'error'; text: string }
   /** A message between two tasks' agents: 'out' in the sender's chat, 'in' in the receiver's. */
   | { kind: 'mail'; dir: 'out' | 'in'; toTask: string; toOwner?: string; fromTask?: string; text: string; delivered: MailDelivery }
@@ -304,8 +324,9 @@ function writeFailed(e: unknown) {
 /** Why the last write failed, while it still fails (disk.ts shows it). */
 export const writeProblem = () => lastWriteError || null;
 
-/** Writes what is still unsaved; true when everything is on disk. */
-function flush(): boolean {
+/** Writes what is still unsaved; true when everything is on disk. `withTasks: false`: only the event lines (an event
+ *  append), tasks.json waits for save()'s timer, so a busy turn does not rewrite the whole task list per event. */
+function flush(withTasks = true): boolean {
   try {
     for (const [taskId, lines] of unwritten) {
       // A failed append may have left half a line: start on a new line, the loader skips the broken one.
@@ -315,7 +336,7 @@ function flush(): boolean {
       broken.delete(taskId);
       unwritten.delete(taskId);
     }
-    if (tasksDirty) {
+    if (tasksDirty && withTasks) {
       const tmp = `${TASKS_FILE}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(tasks, null, 2));
       fs.renameSync(tmp, TASKS_FILE);
@@ -333,7 +354,7 @@ function flush(): boolean {
 /** Events of a task go to disk in order: a line waits behind the ones that could not be written yet. */
 function appendEventLine(taskId: string, line: string) {
   unwritten.set(taskId, (unwritten.get(taskId) ?? '') + line);
-  flush();
+  flush(false);
 }
 
 let saveTimer: NodeJS.Timeout | null = null;
@@ -359,8 +380,9 @@ function emit(msg: unknown) {
 }
 
 export const listTasks = () => tasks;
-/** Tasks the apps show: not the WhatsApp chat (whatsapp.ts), which the person sees only in WhatsApp. Agents still see all. */
-export const isHiddenTask = (t: Pick<Task, 'channel'> | undefined) => t?.channel === 'whatsapp';
+/** Tasks the apps show: not the WhatsApp chat (whatsapp.ts), which the person sees only in WhatsApp, and not the Inbox's
+ *  conversation sessions (inbox.ts), which show in the Inbox page. Agents still see all. */
+export const isHiddenTask = (t: Pick<Task, 'channel'> | undefined) => t?.channel === 'whatsapp' || t?.channel === 'inbox';
 export const shownTasks = () => tasks.filter((t) => !isHiddenTask(t));
 /** The tasks a person's app gets: all but someone else's WhatsApp chat (its owner opens it from Bots). */
 export const tasksFor = (person: string | null) => tasks.filter((t) => !isHiddenTask(t) || person === null || t.owner === person);
@@ -371,13 +393,12 @@ export const isTaskId = (id: unknown): id is string => typeof id === 'string' &&
 
 type TaskOrigin = Pick<Task, 'owner' | 'createdBy' | 'account' | 'accountPin' | 'parentTaskId' | 'mailHop'>;
 
-export function createTask(input: { id?: string; prompt: string; cwd: string; model: string; provider?: string; place?: string; title?: string; incognito?: boolean; channel?: 'whatsapp'; route?: Route; systemFix?: boolean } & TaskOrigin): Task {
+export function createTask(input: { id?: string; prompt: string; cwd: string; model: string; provider?: string; place?: string; title?: string; incognito?: boolean; channel?: 'whatsapp' | 'inbox'; route?: Route; systemFix?: boolean } & TaskOrigin): Task {
   const now = Date.now();
-  const firstLine = input.prompt.trim().split('\n')[0] ?? '';
   const task: Task = {
     // The app may pick the id itself (it shows the task before the service has it); never one that is taken.
     id: input.id && isTaskId(input.id) && !getTask(input.id) ? input.id : randomUUID().slice(0, 8),
-    title: input.title?.trim() || (firstLine.length > 80 ? `${firstLine.slice(0, 77)}…` : firstLine) || 'New task',
+    title: input.title?.trim() || promptTitle(input.prompt),
     prompt: input.prompt,
     cwd: input.cwd,
     model: input.model,
@@ -470,6 +491,9 @@ function eventsFile(taskId: string) {
 
 /** A task's events in the current shape: an old `by: 'tim'` message reads as 'person' with the task's owner
  *  (see normalizeEvent). Hidden events (rewound, cancelled) are left out. The stored events and the file keep what they have. */
+/** A task's events as stored (also rewound ones), without a copy: for indexes that only read them (routes/media.ts). */
+export const rawEvents = (taskId: string): readonly ChatEvent[] => storedEvents(taskId);
+
 export function getEvents(taskId: string): ChatEvent[] {
   const owner = getTask(taskId)?.owner;
   return storedEvents(taskId)
@@ -548,23 +572,30 @@ export function addEvent(taskId: string, input: EventInput): ChatEvent {
   emit({ type: 'event', taskId, event: ev });
   if (ev.kind === 'ask') syncAsking(taskId);
   if (ev.kind === 'done') syncTodos(taskId);
+  if (ev.kind === 'done' || ev.kind === 'user') plans.delete(taskId);
   if (ev.kind === 'tool') syncNow(taskId, ev);
   return ev;
 }
 
+/** How often a task's events were changed in place (patchEvent): indexes over them (routes/media.ts) build again. */
+const patchCount = new Map<string, number>();
+export const eventPatches = (taskId: string): number => patchCount.get(taskId) ?? 0;
+
 export function patchEvent(taskId: string, eventId: string, fields: Record<string, unknown>) {
   const ev = storedEvents(taskId).find((e) => e.id === eventId);
   if (!ev) return;
+  patchCount.set(taskId, eventPatches(taskId) + 1);
   if (ev.kind === 'tool' && typeof fields.file === 'string') {
     const branch = editBranch(taskId, { name: typeof fields.name === 'string' ? fields.name : ev.name, file: fields.file, branch: ev.branch });
     if (branch !== undefined) fields = { ...fields, branch };
   }
   Object.assign(ev, fields);
   appendEventLine(taskId, `${JSON.stringify({ patch: eventId, fields })}\n`);
-  emit({ type: 'event', taskId, event: ev });
+  // `patch`: an update of an event already sent (a card answered or closed), not a new one (channels.ts sends only new ones).
+  emit({ type: 'event', taskId, event: ev, patch: true });
   if (ev.kind === 'ask') syncAsking(taskId);
   if (ev.kind === 'done' || 'hidden' in fields) syncTodos(taskId);
-  if (ev.kind === 'tool' && isPlanTool(ev.name)) plans.delete(taskId);
+  if ((ev.kind === 'tool' && isPlanTool(ev.name)) || 'hidden' in fields) plans.delete(taskId);
 }
 
 /** Keeps Task.openTodos in step with the newest done card (the person's "Your to-dos", also after Archive). */
@@ -587,19 +618,18 @@ export function syncTodos(taskId: string) {
   emit({ type: 'task', task });
 }
 
-/** The plan of each task's session as its tool events built it (rebuilt from the events when missing). */
+/** The step list of each task's chat (planOf: also closed by a done card, gone once the agent stops following it),
+ *  rebuilt from the events when missing. */
 const plans = new Map<string, PlanItem[] | null>();
 
 /** Keeps Task.now (what the agent does right now) in step while it works. */
 function syncNow(taskId: string, ev: Extract<ChatEvent, { kind: 'tool' }>) {
   const task = getTask(taskId);
   if (!task) return;
+  // Every tool call can make a list stale (planOf counts them), so the list is read again from the events; the
+  // cache only saves that work for the calls between two changes of the list.
   let plan = plans.get(taskId);
-  if (plan === undefined) {
-    plan = null;
-    for (const e of storedEvents(taskId)) if (e.kind === 'tool' && isPlanTool(e.name) && e !== ev) plan = applyPlan(plan, e);
-  }
-  if (isPlanTool(ev.name)) plan = applyPlan(plan, ev);
+  if (plan === undefined || isPlanTool(ev.name) || plan) plan = planOf(storedEvents(taskId));
   plans.set(taskId, plan);
   const now = nowOf(plan, isPlanTool(ev.name) ? null : ev) ?? task.now ?? null;
   if (!now || (task.now && task.now.text === now.text && task.now.step === now.step && task.now.of === now.of)) return;

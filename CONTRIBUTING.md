@@ -4,14 +4,14 @@ Thanks for your interest. Bug reports, ideas and pull requests are welcome.
 
 You do not need to write code to help: **an issue is enough.** The Taskdesk team reads every issue and fixes the bugs and builds the ideas we agree on. A pull request is welcome when you (or your agent) can make the change, but never required.
 
-- **Questions and setup help:** [Discussions](https://github.com/linedesk/taskdesk/discussions).
+- **Questions and setup help:** [Discussions](https://github.com/taskdeskdev/taskdesk/discussions).
 - **Bugs and ideas:** open an issue with the templates.
 - **Security issues:** do not open a public issue. See [SECURITY.md](SECURITY.md).
 - **Bigger changes:** open an issue first, so we can agree on the approach before you spend time on it.
 
 ## Report with your agent (the preferred way)
 
-Taskdesk is built with coding agents, and the easiest way to report a bug or an idea is to let one do it. In Taskdesk, Report a bug (⇧Q) › Take it to GitHub, or Fix it on GitHub on an error card, starts a task that does the steps below with your GitHub login. Any other agent can follow them too:
+Taskdesk is built with coding agents, and the easiest way to report a bug or an idea is to let one do it. In Taskdesk, Report a bug (⇧Q) › Take it to GitHub, or Report it on an error card, starts a task that does the steps below with your GitHub login. Any other agent can follow them too:
 
 1. Search open and closed issues and pull requests first. Already there: add what is new as a comment instead of a new issue.
 2. Open the issue with the matching template (bug report or feature request), with the error, the stack trace and the versions.

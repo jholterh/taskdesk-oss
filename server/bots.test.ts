@@ -204,7 +204,7 @@ test('assistantStats: the WhatsApp chat as a read-only Bot (messages this week, 
   assert.equal(s.stuck, null);
   assert.match(s.bot.metric?.text ?? '', /3 messages this week · 2 routines/);
   const off = bots.assistantStats(store.getTask(t.id)!, [], { linked: false, state: 'off', number: null, allowed: 0, guests: 0 }, 0, now);
-  assert.equal(off.stuck?.why, 'WhatsApp is not linked');
+  assert.equal(off.stuck?.why, 'No messenger is linked');
 });
 
 test('runJobNow: Run now wakes a Bot at once, skips the gate, keeps the schedule; refuses a busy one', () => {
@@ -261,32 +261,33 @@ test('raisesBudget: agents change everything but raising the budget', () => {
 });
 
 test('Hire a Bot names the folder botFrom gives the Bot, from its first message on', async () => {
-  const { botDirOf, hirePrompt } = await import('../web/botdir.ts');
+  const { botDirOf } = await import('../web/botdir.ts');
   for (const name of ['CI Keeper!', '  Growth  Bot ', 'Ünïcode Bötchen', 'A very long name for a Bot that goes past forty letters']) {
     const b = bots.botFrom({ name, job: 'x' }, null, 'abcdef12');
     if ('error' in b) throw new Error(b.error);
     assert.equal(botDirOf(name, 'abcdef12'), b.dir, name);
   }
-  const p = hirePrompt('abcdef12', 'CI Keeper', 'Keep master green.', 'every hour');
-  assert.match(p, /your Bot folder ~\/\.claude\/bots\/ci-keeper-abcdef /);
-  assert.match(p, /GET \/api\/tasks\/abcdef12\/bot/);
-  assert.doesNotMatch(p, /wake-up note names it/);
 });
 
-test('Hire a Bot in words: its agent drafts the Bot, makes the task a Bot at once and asks only what it cannot decide', async () => {
+test('Hire a Bot in words: its agent drafts the Bot, makes the task a Bot at once and settles how it runs in one card', async () => {
   const { builderPrompt } = await import('../web/botdir.ts');
   const p = builderPrompt('abcdef12', 'Watch our Stripe payouts\nand tell me when one fails', ['Acme'], undefined);
   assert.match(p, /> Watch our Stripe payouts\n> and tell me when one fails/);
   assert.match(p, /POST \/api\/tasks\/abcdef12\/bot with \{"name", "face", "job", "level", "budget", "company", "unit"\}/);
   assert.match(p, /mine: Acme/);
-  assert.match(p, /at most 3 short questions/);
+  assert.match(p, /Post one ask_user card: in 2-4 short lines your plan/);
+  assert.match(p, /when you wake up, how much you do alone/);
   assert.match(p, /Schedule your wake-ups with the schedule tool: the rhythm you chose/);
   assert.doesNotMatch(p, /template/);
   const t = builderPrompt('abcdef12', 'Keep CI green', [], { name: 'CI Keeper', face: '🟢', job: 'Keep the trunk green.', wake: 'every 3 hours', budget: 0, level: 2 });
-  assert.match(t, /template "🟢 CI Keeper"/);
+  assert.match(t, /template "🟢 CI Keeper" \(its usual setup: wakes up every 3 hours, level 2/);
   // A voice message (its transcript comes at the end of the message), with or without typed words.
   const v = builderPrompt('abcdef12', '', [], undefined, [], true);
   assert.match(v, /I said it in my voice message: its transcript is at the end of this message/);
   assert.doesNotMatch(v, /^> /m);
   assert.match(builderPrompt('abcdef12', 'Keep CI green', [], undefined, [], true), /> Keep CI green\n\nMore in my voice message/);
+  // The settings set in Hire a Bot are kept as they are; empty ones the agent drafts.
+  const c = builderPrompt('abcdef12', 'Keep CI green', [], undefined, [], false, { name: 'CI Keeper', wake: 'every 3 hours', level: 2, budget: 0 });
+  assert.match(c, /I already set: name "CI Keeper", wakes up every 3 hours, level 2 \(merge on green\), \$0 a month for company spend\. Use these exactly; draft only the rest\./);
+  assert.doesNotMatch(builderPrompt('abcdef12', 'Keep CI green', [], undefined, [], false, {}), /I already set/);
 });

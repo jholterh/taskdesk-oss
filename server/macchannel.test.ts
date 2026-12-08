@@ -25,6 +25,12 @@ fs.writeFileSync(
     people: ['ann', 'bob'].map((id, i) => ({ id, name: id === 'ann' ? 'Ann' : 'Bob', logins: [`${id}@example.com`], linuxUser: `td-${id}`, admin: i === 0, git: { name: id, email: `${id}@example.com` }, gateway: { port: 7400 + i }, accountOrder: [], allowAgentWake: 'no' })),
   }),
 );
+// Two company accounts for everyone (private sessions on the Mac get their logins from here, privatelogin.ts).
+process.env.TASKDESK_SECRETS_DIR = path.join(dir, 'secrets');
+process.env.TASKDESK_ACCOUNT_ONE_TOKEN = `sk-ant-oat01-${'a'.repeat(40)}`;
+process.env.TASKDESK_ACCOUNT_ONE_EMAIL = 'one@example.com';
+process.env.TASKDESK_ACCOUNT_TWO_TOKEN = `sk-ant-oat01-${'b'.repeat(40)}`;
+process.env.TASKDESK_ACCOUNTS = 'one,two';
 const sock = path.join(dir, 'serve.sock');
 process.env.TASKDESK_MAC_CHANNEL_URL = `ws+unix://${sock}:`;
 
@@ -127,6 +133,16 @@ test('computer words in the prompt by platform: Mac tools only for a Mac', async
   assert.match(pc, /Ann's computer \(a Windows PC\): `run_on_mac` for steps on that PC\./);
   assert.doesNotMatch(pc, /cua_mac|browser_mac|macOS/);
   assert.match(computerLine('Ann', { computer: 'linux' }), /a Linux computer\): `run_on_mac` for steps on that Linux computer\./);
+  // Cua Driver on a Windows PC or a Linux desktop: `cua_pc`, only when the task gets it.
+  const withCua = computerLine('Ann', { computer: 'windows', cua: 'cua_pc' });
+  assert.match(withCua, /`run_on_mac` for steps on that PC, `cua_pc` for the apps on that PC \(Cua Driver; background only.*without asking\)\.$/);
+  assert.doesNotMatch(withCua, /cua_mac|browser_mac|macOS/);
+  assert.doesNotMatch(computerLine('Ann', { computer: 'mac', cua: 'cua_mac' }), /cua_pc/);
+  const { realPointerRefusal } = await import('./macpointer.ts');
+  const onPc = realPointerRefusal('bring_to_front', 'Ann', false).content[0].text;
+  assert.match(onPc, /on their computer while/);
+  assert.doesNotMatch(onPc, /browser_mac|on the Mac while/);
+  assert.match(realPointerRefusal('bring_to_front', 'Ann').content[0].text, /on the Mac while.*browser_mac/);
 });
 
 test('a card command runs on the Mac after the click; the agent gets output and exit code', async () => {
@@ -510,4 +526,101 @@ test('a second Mac pairs next to the first; both stay paired, the first stays th
   await until(() => mc.macStatus('ann').pending?.id === 'nMac', 'asks again after Forget');
   agent.stopMacAgent();
   mc.unpair('ann');
+});
+
+test('a computer that joined with the person\'s own code pairs at once and takes over as the default; a refusal can be undone', async () => {
+  const asked: string[] = [];
+  mc.setPairingAskedForTest((_p, node) => asked.push(node.id));
+  let own = true;
+  mc.setOwnJoinForTest(async (p, id) => own && p === 'ann' && id === '9');
+  devices['100.64.0.205'] = { node: { id: '9', name: 'anns-mac-2' }, os: 'macOS', login: 'ann@example.com' };
+  const reconnectFrom = async (ip: string) => {
+    agent.stopMacAgent();
+    await until(() => agent.macAgentStatus().state === 'off', 'agent stopped');
+    from = ip;
+    agent.startMacAgent();
+  };
+  try {
+    // Paired on its old network first (its hello's host name is kept).
+    await reconnectFrom('100.64.0.201');
+    await until(() => mc.macStatus('ann').pending?.id === 'nMac' || mc.macConnected('ann', 'nMac'), 'old network');
+    if (!mc.macConnected('ann', 'nMac')) mc.answerPairing('ann', true, 'nMac');
+    await until(() => mc.macConnected('ann', 'nMac'), 'old pairing');
+    assert.equal(mc.macStatus('ann').primaryId, 'nMac');
+    asked.length = 0;
+    // The same computer on the Taskdesk network, joined with the person's own desktop code: no question, paired, and
+    // the default now (its old name is away).
+    await reconnectFrom('100.64.0.205');
+    await until(() => mc.macConnected('ann', '9'), 'paired by its own code');
+    assert.equal(mc.macStatus('ann').pending, null);
+    assert.deepEqual(asked, [], 'nobody is asked');
+    assert.equal(mc.macStatus('ann').primaryId, '9');
+    assert.ok(mc.macStatus('ann').macs.some((m) => m.id === 'nMac'), 'the old pairing stays (it works again on the old network)');
+    // Back on the old network: that pairing still works and becomes the default again.
+    await reconnectFrom('100.64.0.201');
+    await until(() => mc.macConnected('ann', 'nMac'), 'old network again');
+    await until(() => mc.macStatus('ann').primaryId === 'nMac', 'default again');
+    // Without its own code the same node only asks, and the person hears of it once.
+    mc.unpair('ann', '9');
+    own = false;
+    await reconnectFrom('100.64.0.205');
+    await until(() => mc.macStatus('ann').pending?.id === '9', 'asks');
+    assert.deepEqual(asked, ['9']);
+    // Refused: it is listed, and Allow there pairs it after all.
+    mc.answerPairing('ann', false, '9');
+    assert.deepEqual(mc.macStatus('ann').refused.map((r) => r.id), ['9']);
+    mc.answerPairing('ann', true, '9');
+    assert.deepEqual(mc.macStatus('ann').refused, []);
+    await until(() => mc.macConnected('ann', '9'), 'allowed after the refusal', 15_000);
+    // Refused again, then forgotten: it may ask again.
+    mc.unpair('ann', '9');
+    await until(() => mc.macStatus('ann').pending?.id === '9', 'asks again');
+    mc.answerPairing('ann', false, '9');
+    mc.forgetRefused('ann', '9');
+    assert.deepEqual(mc.macStatus('ann').refused, []);
+    await until(() => mc.macStatus('ann').pending?.id === '9', 'asks after Forget', 15_000);
+  } finally {
+    agent.stopMacAgent();
+    mc.unpair('ann');
+    mc.setOwnJoinForTest(null);
+    mc.setPairingAskedForTest(null);
+    from = '100.64.0.201';
+  }
+});
+
+test('one computer under two names', () => {
+  assert.equal(mc.sameComputer({ name: 'janes-macbook-pro' }, { name: 'janes-macbook-pro-2', hostName: 'Janes-MacBook-Pro' }), true);
+  assert.equal(mc.sameComputer({ name: 'x', hostName: 'Janes-MacBook-Pro.local' }, { name: 'janes-macbook-pro-2' }), true);
+  assert.equal(mc.sameComputer({ name: 'janes-macbook-pro' }, { name: 'janes-macbook-air' }), false);
+});
+
+test('a private session on the Mac gets a login of the server; what its Mac reports moves only its own next picks', async () => {
+  from = '100.64.0.201';
+  login = 'ann@example.com';
+  agent.startMacAgent();
+  await until(() => mc.macStatus('ann').pending?.id === 'nMac' || mc.macConnected('ann'), 'hello');
+  if (!mc.macConnected('ann')) mc.answerPairing('ann', true);
+  await until(() => mc.macConnected('ann') && agent.macAgentStatus().state === 'connected', 'connected');
+  const first = await agent.askServer({ t: 'claude-login' });
+  assert.equal(first?.account, 'one');
+  assert.equal(first?.email, 'one@example.com');
+  assert.equal(first?.token, `sk-ant-oat01-${'a'.repeat(40)}`);
+  assert.ok(agent.tellServer({ t: 'claude-account', kind: 'limit', account: 'one', resetsAt: Date.now() + 3_600_000 }));
+  // The report has no answer: the next question goes out after it on the same socket, so the server has it by then.
+  const next = await agent.askServer({ t: 'claude-login' });
+  assert.equal(next?.account, 'two');
+  // A report about an account this Mac was not given changes nothing.
+  agent.tellServer({ t: 'claude-account', kind: 'limit', account: 'nope' });
+  assert.equal((await agent.askServer({ t: 'claude-login' }))?.account, 'two');
+  // A problem with the last one: no account left for this person's private sessions.
+  agent.tellServer({ t: 'claude-account', kind: 'problem', account: 'two' });
+  assert.deepEqual(Object.keys((await agent.askServer({ t: 'claude-login' })) ?? {}).sort(), ['id', 't']);
+  // The private window's list: both accounts, in pick order, out for now as the Mac reported; no tokens.
+  const list = (await agent.askServer({ t: 'claude-accounts' }))?.accounts as { id: string; name: string; state: string; until: number | null }[];
+  assert.deepEqual(list.map((a) => [a.id, a.name, a.state]), [['one', 'one@example.com', 'limited'], ['two', 'TWO', 'limited']]);
+  assert.ok(!JSON.stringify(list).includes('sk-ant-'));
+  // The Mac's word counts only there: the person's tasks on the server still get the first account.
+  const accounts = await import('./accounts.ts');
+  assert.equal((await accounts.loginFor('ann'))?.accountId, 'one');
+  agent.stopMacAgent();
 });

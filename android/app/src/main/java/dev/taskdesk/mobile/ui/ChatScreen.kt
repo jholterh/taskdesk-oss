@@ -7,6 +7,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material3.RadioButton
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,6 +20,7 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -33,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -50,13 +56,27 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
 import dev.taskdesk.mobile.Attachments
+import dev.taskdesk.mobile.Quote
+import dev.taskdesk.mobile.Quotes
+import kotlinx.coroutines.launch
 import dev.taskdesk.mobile.Cards
 import dev.taskdesk.mobile.Media
+import dev.taskdesk.mobile.Picks
+import dev.taskdesk.mobile.PlanRules
 import dev.taskdesk.mobile.api.Model
 import dev.taskdesk.mobile.RemindTimes
 import dev.taskdesk.mobile.View
 import dev.taskdesk.mobile.ViewRule
+import dev.taskdesk.mobile.Priority
 import dev.taskdesk.mobile.api.ChatEvent
 import dev.taskdesk.mobile.api.TaskItem
 
@@ -68,6 +88,8 @@ fun shownEvents(events: List<ChatEvent>): List<ChatEvent> =
             "user" -> !e.text.isNullOrBlank() || e.voice != null
             "assistant" -> !e.text.isNullOrBlank()
             "orchestrator" -> false
+            // The step list's own tool calls: the steps line above the reply box shows them (Steps.kt).
+            "tool" -> e.name !in PlanRules.TOOLS
             else -> true
         }
     }
@@ -85,6 +107,10 @@ class TaskActions(
     val loadModels: () -> Unit,
     /** Report a bug about this task (its steps can go along). */
     val reportBug: () -> Unit = {},
+    /** Priority on (`minutes`: null or 0 until turned off) or off (Priority.kt). */
+    val priority: (on: Boolean, minutes: Int?) -> Unit = { _, _ -> },
+    /** A task that waits for room starts on the server now (POST /api/tasks/:id/start-now). */
+    val startNow: () -> Unit = {},
 )
 
 /** The reply box's side: send (text, files, a voice message) and dictation. */
@@ -111,6 +137,10 @@ fun ChatScreen(
     approvals: (@Composable () -> Unit)? = null,
     /** The server browser's live view (only when the server has one). */
     openBrowser: (() -> Unit)? = null,
+    /** Opens a page of the preview (the task's `previews`) full screen. */
+    openPreview: ((TaskItem.PreviewRef) -> Unit)? = null,
+    /** Who this phone acts as (a person id): a reply to their own message quotes "my message". */
+    me: String? = null,
 ) {
     val p = LocalPalette.current
     val archived = task?.status == "archived"
@@ -122,6 +152,7 @@ fun ChatScreen(
     val picks = answers.values.filter { it.picked.isNotEmpty() }.map { it.evId }.toSet() + doneAnswers.values.map { it.evId }
     val rows = shownEvents(events).filter { it.id != dock.card?.id && it.id !in picks && it.hidden == null }
     val archiveUnder = if (task == null) null else Cards.replyArchive(events, dock, task.busy, task.status, task.pending)
+    val steps = remember(events) { PlanRules.ofChat(events) }
     val list = rememberLazyListState()
     var draft by rememberSaveable(task?.id) { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
@@ -129,6 +160,25 @@ fun ChatScreen(
     var picking by remember { mutableStateOf(false) }
     var working by remember { mutableStateOf(false) }
     var files by remember(task?.id) { mutableStateOf<List<android.net.Uri>>(emptyList()) }
+    // Reply to one earlier message (web/quote.ts, like WhatsApp): the quote sits above the reply box until it is sent or
+    // removed, and is kept per task like the draft.
+    var quoteWho by rememberSaveable(task?.id) { mutableStateOf<String?>(null) }
+    var quoteText by rememberSaveable(task?.id) { mutableStateOf("") }
+    var quoteId by rememberSaveable(task?.id) { mutableStateOf("") }
+    val quote = quoteWho?.let { Quote(it, quoteText) }
+    fun setQuote(q: Quote?, id: String = "") { quoteWho = q?.who; quoteText = q?.excerpt.orEmpty(); quoteId = id }
+    val scope = rememberCoroutineScope()
+    // Reply on a message: the box gets the keyboard once the quote is above it.
+    val boxFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    var focusAsk by remember { mutableStateOf(0) }
+    LaunchedEffect(focusAsk) { if (focusAsk > 0) runCatching { boxFocus.requestFocus() } }
+    // A tap on a quote: the chat scrolls to the message it quotes (by id, else the newest with that excerpt).
+    fun showQuoted(q: Quote, id: String = "") {
+        val at = rows.indexOfFirst { it.id == id }.takeIf { it >= 0 }
+            ?: Quotes.sourceOf(rows.filter { it.kind == "user" || it.kind == "assistant" }, q)?.let { src -> rows.indexOfFirst { it.id == src.id } }
+            ?: -1
+        if (at >= 0) scope.launch { list.animateScrollToItem(at) }
+    }
     val total = rows.size + (if (dock.card != null) 1 else 0)
     LaunchedEffect(total, dock.card?.id) { if (total > 0) list.animateScrollToItem(total - 1) }
     Scaffold(
@@ -140,25 +190,46 @@ fun ChatScreen(
                         Text(task?.title ?: "", maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium.copy(lineHeight = 20.sp))
                         if (task != null) {
                             val v = ViewRule.viewOf(task)
+                            val waiting = task.placeWait
                             Text(
-                                if (v == View.WORKING) task.now?.text ?: "Working" else task.folderName,
+                                when {
+                                    // Waiting for room (server/placement.ts): the web's chip (its reason is in the chat's status row).
+                                    waiting != null -> "Waiting for room"
+                                    v == View.WORKING -> task.now?.text ?: "Working"
+                                    else -> task.folderName
+                                },
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (v == View.WORKING) p.live else p.inkFaint,
+                                color = if (waiting != null) p.inkMuted else if (v == View.WORKING) p.live else p.inkFaint,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
                 actions = {
+                    if (task != null && openPreview != null) PreviewsButton(task.previews.orEmpty(), openPreview)
                     openBrowser?.let { IconButton(onClick = it) { Icon(Glyphs.Globe, "Server browser") } }
                     if (task != null) {
+                        if (task.placeWait != null && !archived) TextButton(onClick = actions.startNow, enabled = !offline) { Text("Start now") }
                         if (archived) TextButton(onClick = actions.unarchive) { Text("Unarchive") } else IconButton(onClick = actions.archive) { Icon(Glyphs.Archive, "Archive") }
                         Box {
                             IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "More") }
                             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                                 if (!archived) RemindTimes.presets().forEach { pr ->
                                     DropdownMenuItem(text = { Text("Later: ${pr.label}") }, onClick = { menu = false; actions.later(pr.at) })
+                                }
+                                // Priority: pinned at the top, its cards push as urgent (Priority.kt).
+                                if (task.isPriority()) DropdownMenuItem(
+                                    text = { Text("Priority off") },
+                                    leadingIcon = { Icon(Glyphs.Bolt, null, tint = p.amber) },
+                                    onClick = { menu = false; actions.priority(false, null) },
+                                ) else if (!archived) Priority.CHOICES.forEach { c ->
+                                    DropdownMenuItem(
+                                        text = { Text("Make priority: ${c.label.replaceFirstChar { it.lowercase() }}") },
+                                        leadingIcon = { Icon(Glyphs.Bolt, null, tint = p.amber) },
+                                        onClick = { menu = false; actions.priority(true, c.minutes.takeIf { it > 0 }) },
+                                    )
                                 }
                                 if (task.busy) DropdownMenuItem(text = { Text("Stop") }, onClick = { menu = false; actions.stop() })
                                 else if (task.pending in setOf("stopped", "error", "limit")) DropdownMenuItem(text = { Text("Resume") }, onClick = { menu = false; actions.resume() })
@@ -177,6 +248,12 @@ fun ChatScreen(
             Column(Modifier.background(p.bg).navigationBarsPadding().imePadding()) {
                 if (error != null) Text(error, color = p.danger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp))
                 if (offline) Text("Offline · view only", color = p.inkFaint, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                // The agent's steps (Claude Code's own list, PlanRules.kt), from two on, while one is open.
+                // Only while the agent works, like the web (web/Chat.tsx): an idle task has no step in progress to show.
+                if (task != null && (task.busy || task.status == "working") && PlanRules.shows(steps)) StepStrip(steps!!, Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+                quote?.let { q ->
+                    QuoteBlock(q, onClick = { showQuoted(q, quoteId) }, onRemove = { setQuote(null) }, modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp))
+                }
                 ReplyBox(
                     placeholder = dock.ask?.let { a -> a.input?.placeholder ?: "Answer" } ?: "Reply",
                     text = draft,
@@ -187,12 +264,19 @@ fun ChatScreen(
                     voice = voiceOn,
                     // The box answers the open question card (askId), as on the web; else a plain reply. Text that was not
                     // sent comes back into the box.
+                    // The quote goes first (Quotes.withQuote); text that was not sent comes back with its quote above the box.
                     onSend = {
-                        val text = draft
-                        reply.send(text, dock.ask?.id, files, null) { back -> draft = if (draft.isBlank()) back else back + "\n" + draft }
-                        draft = ""; files = emptyList()
+                        val text = Quotes.withQuote(draft.trim(), quote)
+                        reply.send(text, dock.ask?.id, files, null) { back ->
+                            val (q, rest) = Quotes.split(back)
+                            if (q != null && quoteWho == null) setQuote(q)
+                            val b = if (q != null) rest.trim() else back
+                            draft = if (draft.isBlank()) b else b + "\n" + draft
+                        }
+                        draft = ""; files = emptyList(); setQuote(null)
                     },
-                    onVoice = { wav -> reply.send("", dock.ask?.id, emptyList(), wav) {} },
+                    onVoice = { wav -> reply.send(Quotes.withQuote("", quote).trim(), dock.ask?.id, emptyList(), wav) {}; setQuote(null) },
+                    focus = boxFocus,
                     onDictate = { wav -> reply.dictate(wav) { t -> if (t.isNotBlank()) draft = if (draft.isBlank()) t else draft.trimEnd() + " " + t } },
                 )
             }
@@ -208,9 +292,29 @@ fun ChatScreen(
                 when (e.kind) {
                     "ask" -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { PastAskCard(e, answers[e.id]); MediaList(Media.of(e)) }
                     "done" -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { PastDoneCard(e, doneAnswers[e.id]); MediaList(Media.of(e)) }
-                    else -> EventRow(e)
+                    else -> EventRow(
+                        e,
+                        onQuote = { q -> showQuoted(q) },
+                        onReply = if (task != null && !archived && !offline && Quotes.quotable(e, picks)) ({
+                            setQuote(Quote(Quotes.whoOf(e.kind, e.by, e.person, me), Quotes.excerptOf(e.text.orEmpty())), e.id)
+                            focusAsk++
+                        }) else null,
+                    )
                 }
                 if (e.id == archiveUnder) TextButton(onClick = actions.archive) { Text("Archive") }
+            }
+            // The agent stopped (the person's Stop, or an error it could not get past after its own tries): the web's
+            // "The agent stopped · Resume" line; Resume lets it go on where it was (POST /api/tasks/:id/resume).
+            if (task != null && !archived && !task.busy && task.status == "input" && task.pending in setOf("error", "stopped")) {
+                item(key = "resume") {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (task.pending == "error") "The agent stopped after an error" else "The agent stopped",
+                            style = MaterialTheme.typography.bodySmall, color = p.inkMuted, modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(onClick = actions.resume, enabled = !offline) { Text("Resume") }
+                    }
+                }
             }
             approvals?.let { a -> item(key = "approvals") { a() } }
             dock.card?.let { c ->
@@ -239,15 +343,59 @@ fun ChatScreen(
     }
 }
 
+/** A quoted earlier message (web QuoteBlock): a bar on the left, whose ("Agent", "You", a name) and up to 3 lines.
+ *  A tap shows the quoted message; in the composer an × removes the quote. */
 @Composable
-private fun EventRow(e: ChatEvent) {
+fun QuoteBlock(quote: Quote, onClick: (() -> Unit)?, onRemove: (() -> Unit)? = null, modifier: Modifier = Modifier) {
+    val p = LocalPalette.current
+    Row(
+        modifier
+            .height(IntrinsicSize.Min)
+            .background(p.surfaceStrong.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+            .then(if (onClick != null) Modifier.clickable(onClickLabel = "Show this message", onClick = onClick) else Modifier),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.width(3.dp).fillMaxHeight().background(p.inkFaint, RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp)))
+        Column(Modifier.weight(1f, fill = onRemove != null).padding(horizontal = 8.dp, vertical = 5.dp)) {
+            Text(quote.label, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = p.inkMuted, maxLines = 1)
+            Text(quote.excerpt, style = MaterialTheme.typography.bodySmall, color = p.inkMuted, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        }
+        if (onRemove != null) IconButton(onClick = onRemove, modifier = Modifier.size(36.dp)) { Icon(Icons.Filled.Close, "Remove the quote", Modifier.size(16.dp)) }
+    }
+}
+
+/** A long press on a message: Reply (quote it above the reply box) and Copy. */
+@Composable
+private fun ReplyMenu(text: String, onReply: (() -> Unit)?, content: @Composable () -> Unit) {
+    if (onReply == null) { content(); return }
+    var open by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val clipboard = LocalClipboardManager.current
+    Box(Modifier.pointerInput(Unit) { detectTapGestures(onLongPress = { haptic.performHapticFeedback(HapticFeedbackType.LongPress); open = true }) }) {
+        content()
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            DropdownMenuItem(text = { Text("Reply") }, leadingIcon = { Icon(Glyphs.Reply, null) }, onClick = { open = false; onReply() })
+            DropdownMenuItem(text = { Text("Copy") }, onClick = { open = false; clipboard.setText(AnnotatedString(text)) })
+        }
+    }
+}
+
+@Composable
+private fun EventRow(e: ChatEvent, onQuote: (Quote) -> Unit = {}, onReply: (() -> Unit)? = null) {
     val p = LocalPalette.current
     when (e.kind) {
         "user" -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-            val (body, attached) = Attachments.split(e.text.orEmpty())
+            val (whole, attached) = Attachments.split(e.text.orEmpty())
+            // A reply to an earlier message (web/quote.ts): the quote shows as a block above the text.
+            val (quote, rest) = remember(whole) { Quotes.split(whole) }
+            // Elements picked in the desktop app's preview: a short list under the text, never the block the agent reads.
+            val (unpicked, picked) = remember(rest) { Picks.split(rest) }
+            val body = if (quote != null) unpicked.trim() else unpicked
             val refs = remember(e.text) { Attachments.imageRefs(e.text.orEmpty()) }
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Column(Modifier.widthIn(max = 320.dp).background(p.bubble, RoundedCornerShape(16.dp)).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                ReplyMenu(body, onReply) {
+                Column(Modifier.widthIn(max = 320.dp).background(p.bubble, RoundedCornerShape(16.dp)).padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    quote?.let { q -> QuoteBlock(q, onClick = { onQuote(q) }) }
                     e.voice?.let { v ->
                         if (v.id != null) VoicePlay(v.id, v.seconds)
                         if (v.state == "pending") Text("Transcribing…", style = MaterialTheme.typography.labelSmall, color = p.inkFaint)
@@ -256,13 +404,18 @@ private fun EventRow(e: ChatEvent) {
                     if (body.isNotBlank()) {
                         if (refs.isEmpty()) Text(body, color = p.ink) else RefText(body, refs, attached.filter(Media::isMedia), p.ink)
                     }
+                    if (picked.isNotEmpty()) PickedList(picked)
                     attached.filterNot(Media::isMedia).forEach { Text("📎 " + it.substringAfterLast('/'), style = MaterialTheme.typography.labelMedium, color = p.inkMuted) }
                     if (e.queued == true) Text("Queued", style = MaterialTheme.typography.labelSmall, color = p.inkFaint)
+                }
                 }
                 MediaList(attached.filter(Media::isMedia))
             }
         }
-        "assistant" -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) { Markdown(e.text.orEmpty()); MediaList(Media.of(e)) }
+        "assistant" -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            ReplyMenu(e.text.orEmpty(), onReply) { Markdown(e.text.orEmpty(), Modifier.fillMaxWidth()) }
+            MediaList(Media.of(e))
+        }
         "tool" -> Text(
             listOfNotNull(e.name, e.summary?.takeIf { it.isNotBlank() }).joinToString(" · "),
             style = MaterialTheme.typography.labelMedium,
@@ -316,3 +469,26 @@ private fun ModelRow(label: String, sub: String?, selected: Boolean, onClick: ()
 }
 
 private fun v0(e: ChatEvent) = e.voice?.state
+
+/** The elements a message picked in the desktop app's preview (web/Chat.tsx `PickedList`): one row each. */
+@Composable
+private fun PickedList(picks: List<Picks.Shown>) {
+    val p = LocalPalette.current
+    Column(Modifier.padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        picks.forEach { pk ->
+            Row(Modifier.background(p.surface, RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 5.dp), verticalAlignment = Alignment.Top) {
+                androidx.compose.material3.Icon(Glyphs.Picked, "Picked element", tint = p.inkMuted, modifier = Modifier.padding(end = 6.dp).size(16.dp))
+                Column {
+                    Text(
+                        (if (pk.n > 0) "image #${pk.n} · " else "") + pk.what,
+                        style = MaterialTheme.typography.labelMedium, color = p.ink, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    )
+                    if (pk.source.isNotBlank()) Text(
+                        pk.source, style = MaterialTheme.typography.labelSmall.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace),
+                        color = p.inkMuted, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}

@@ -1,7 +1,8 @@
 // Bug reports to the Taskdesk team (docs/bug-reports.md). A person reports a bug or an idea from any client (web, the
 // desktop app, the iPhone, Android: "Report a bug"), or Taskdesk offers it by itself when it hits an error: a turn that
 // ended in an error, or the orchestrator noticing that Taskdesk itself misbehaved (`offerReport`, a card with Send /
-// See it first / Not now / Never ask). Nothing leaves without the person's own click (never an agent's call).
+// See it first / Not now / Never ask). Nothing leaves without the person's own click (never an agent's call),
+// except care's upstream reports, which the person's own setting allows (docs/care.md, routes/care.ts).
 //
 // What a report holds (schema taskdesk.bug-report/1): the person's text, the kind (bug or idea), where it came from,
 // versions (Taskdesk, Claude Code, Node, OS, the client), the error with its stack trace, the client's last errors,
@@ -28,7 +29,7 @@ import { getProvider } from './providers.ts';
 export const SCHEMA = 'taskdesk.bug-report/1';
 export const DEFAULT_REPORT_URL = 'https://linedesk.ai/api/taskdesk-reports';
 /** Where an agent takes a report on GitHub (the preferred way): issues and pull requests of the open-source repo. */
-export const reportRepo = (env: Record<string, string | undefined> = process.env) => env.TASKDESK_REPORT_REPO?.trim() || 'linedesk/taskdesk';
+export const reportRepo = (env: Record<string, string | undefined> = process.env) => env.TASKDESK_REPORT_REPO?.trim() || 'taskdeskdev/taskdesk';
 export const TEXT_MAX = 5000;
 export const SCREENSHOT_MAX_BYTES = 1_500_000;
 const PER_HOUR = 10;
@@ -514,11 +515,11 @@ export function offerReport(taskId: string, source: Exclude<ReportSource, 'manua
     question: 'Report this error to the Taskdesk team?',
     context: `${source === 'orchestrator' ? 'Taskdesk noticed a problem' : 'Taskdesk hit an error'}: ${short}\n\nOn GitHub (the preferred way) an agent opens a public issue in ${reportRepo()} by its contribution guide and, when it can, a pull request with the fix; it asks you to sign in to GitHub first if needed and shows you the text before it posts. Or send the report privately to the Taskdesk team. Either way it holds the error with its stack trace, the versions and this task's technical steps (no chat text), with keys, emails, names, addresses and hosts masked.`,
     options: [
-      { label: 'Fix it on GitHub', reply: 'bug-github', description: `A new task opens an issue in ${reportRepo()} and, when it can, a pull request with the fix (public, shown to you first)` },
-      ...(reportUrl() ? [{ label: 'Send privately', reply: 'bug-send', description: 'Only to the Taskdesk team, not public' }] : []),
+      { label: 'Report it', reply: 'bug-github', description: `On GitHub: a new task opens an issue in ${reportRepo()} and, when it can, a pull request with the fix (public, shown to you first)` },
+      ...(reportUrl() ? [{ label: 'Send privately', reply: 'bug-send', description: 'Only to the Taskdesk team, not public', more: true }] : []),
       { label: 'See it first', reply: 'bug-look', description: 'Opens the report: what goes along, a screenshot and your note' },
       { label: 'Not now', reply: 'bug-no' },
-      { label: 'Never ask', reply: 'bug-never', description: 'No more offers; Report a bug still works (⌘K)' },
+      { label: 'Never ask', reply: 'bug-never', description: 'No more offers; Report a bug still works (⌘K)', more: true },
     ],
     links: [],
     commands: [],

@@ -11,6 +11,7 @@
 // What a person may do to a task is in authz.ts.
 import { startOpenModelRefresh } from './openmodels.ts';
 import { handleMacUpgrade } from './macchannel.ts';
+import { handleChromeBridgeUpgrade } from './chromebridge.ts';
 import { startMacAgent } from './macagent.ts';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -18,7 +19,7 @@ import type net from 'node:net';
 import path from 'node:path';
 import { pipeline } from 'node:stream';
 import { WebSocketServer } from 'ws';
-import { recover, startTimers, handleMcp, drain, nameJobs } from './runner.ts';
+import { recover, startTimers, handleMcp, drain, nameJobs, careSweep } from './runner.ts';
 import { handleVaultMcp } from './vaultmcp.ts';
 import { handleEngineMcp } from './enginemcp.ts';
 import { runMigrations } from './migrate.ts';
@@ -26,7 +27,8 @@ import { DATA_DIR, broadcast, getTask, isHiddenTask, onChange } from './store.ts
 import { attachTerminal } from './terminal.ts';
 import { startMobile } from './mobile.ts';
 import { notifyPerson, notifyTodo, startPush } from './push.ts';
-import { notifyWhatsApp, startWhatsApp } from './whatsapp.ts';
+import { startWhatsApp } from './whatsapp.ts';
+import { notifyChat, startChannels } from './channels.ts';
 import { startAwake } from './awake.ts';
 import { startSystem } from './system.ts';
 import { startCleanup } from './cleanup.ts';
@@ -36,7 +38,8 @@ import { LOCAL_CTX, type Ctx } from './ctx.ts';
 import { fromThisMachine, localRefused, resolveCtx, viaUnixSocket } from './identity.ts';
 import { getPerson, isMultiplayer, listPeople, personByLogin } from './people.ts';
 import { asPerson } from './settings.ts';
-import { MCP_TOKEN_HEADER, canAttachTerminal, isAdmin, mcpAllowed, visibleTo } from './authz.ts';
+import { MCP_TOKEN_HEADER, can, canAttachTerminal, isAdmin, mcpAllowed, visibleTo } from './authz.ts';
+import { PREVIEW_PREFIX, servePreview } from './preview.ts';
 import { DEMO, DIST, Router, allowedHost, allowedOrigin, json, markSocketConn, readBody, requestHost, requestUrl, viaSocket } from './routes/router.ts';
 import { serveMedia, sendMedia } from './routes/media.ts';
 import * as tasks from './routes/tasks.ts';
@@ -59,18 +62,27 @@ import * as mobilePair from './routes/mobile.ts';
 import * as siteLogins from './routes/sitelogins.ts';
 import * as passwordRoutes from './routes/passwords.ts';
 import * as todosRoutes from './routes/todos.ts';
+import * as inboxRoutes from './routes/inbox.ts';
 import * as issuesRoutes from './routes/issues.ts';
 import * as whatsappRoutes from './routes/whatsapp.ts';
+import * as channelRoutes from './routes/channels.ts';
+import { startTelegram } from './telegram.ts';
+import { startSlack } from './slack.ts';
+import { startDiscord } from './discord.ts';
+import { startEmail } from './email.ts';
 import * as usageRoutes from './routes/usage.ts';
 import * as botRoutes from './routes/bots.ts';
 import * as setupRoutes from './routes/setup.ts';
 import * as updateRoutes from './routes/update.ts';
 import * as meshRoutes from './routes/mesh.ts';
+import * as memoryRoutes from './routes/memory.ts';
+import * as careRoutes from './routes/care.ts';
 import { flushUsage } from './usagelog.ts';
 import { startPrices } from './prices.ts';
 import { startPlanPrices } from './fees.ts';
 import { startTodoReminders } from './todos.ts';
 import { watchTasks } from './issues.ts';
+import { watchTaskApprovals } from './taskapprovals.ts';
 import { startStreams } from './streams.ts';
 import { ensureRetro } from './retro.ts';
 import { requestRelogin } from './relogin.ts';
@@ -97,7 +109,7 @@ if (SOCKET && (await probeSocket(SOCKET)) === 'live') {
 }
 
 const router = new Router();
-for (const m of [tasks, system, media, accounts, places, settings, mac, connectors, logins, browser, agents, notify, mobilePair, siteLogins, passwordRoutes, todosRoutes, issuesRoutes, whatsappRoutes, usageRoutes, botRoutes, setupRoutes, updateRoutes, errorRoutes, reportRoutes, meshRoutes]) m.register(router);
+for (const m of [tasks, system, media, accounts, places, settings, mac, connectors, logins, browser, agents, notify, mobilePair, siteLogins, passwordRoutes, todosRoutes, inboxRoutes, issuesRoutes, whatsappRoutes, channelRoutes, usageRoutes, botRoutes, setupRoutes, updateRoutes, errorRoutes, reportRoutes, meshRoutes, memoryRoutes, careRoutes]) m.register(router);
 
 /** Server-wide changes that are the admin's in multiplayer (in route modules that do not check it themselves). */
 const adminOnly = (method: string, parts: string[]) => parts[1] === 'places' && method !== 'GET';
@@ -216,6 +228,20 @@ const onRequest: http.RequestListener = (req, res) => {
     serveMedia(ctx, req, res, url);
     return;
   }
+  if (url.pathname.startsWith(PREVIEW_PREFIX)) {
+    // A task's files in the preview (preview.ts): the token is the key, the page runs in a sandbox. Only the Host
+    // check here: an <iframe> or webview cannot send the x-taskdesk header.
+    if (!allowedHost(req)) {
+      res.writeHead(403).end();
+      return;
+    }
+    // Whoever may read the task (everyone of a shared server, except another person's WhatsApp chat).
+    servePreview(req, res, url, (root) => {
+      const t = getTask(root.task);
+      return !!t && can(ctx, t, 'read');
+    });
+    return;
+  }
   if (url.pathname.startsWith('/oauth/cb/') || url.pathname.startsWith('/oauth/google/')) {
     // A connector's sign-in comes back here as a browser redirect (routes/connectors.ts), or a Google account's
     // sign-in page (googlesignin.ts, a ticket from the API): no x-taskdesk header possible, so only the Host check;
@@ -313,8 +339,18 @@ const onUpgrade = (req: http.IncomingMessage, socket: import('node:stream').Dupl
     socket.end('HTTP/1.1 403 Forbidden\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
     return;
   }
-  // Only pages served from this service may connect (no other website in the browser).
   const origin = req.headers.origin ?? '';
+  // The person's Chrome extension connects here (server mode; authenticated via Tailscale ctx + 0600 per-person token).
+  // Checked before allowedOrigin because Chrome extensions send Origin: chrome-extension://<id>.
+  if (url.pathname === '/chromebridge') {
+    if (!isServer()) {
+      socket.destroy();
+      return;
+    }
+    handleChromeBridgeUpgrade(req, socket, head, ctx);
+    return;
+  }
+  // Only pages served from this service may connect (no other website in the browser).
   if (origin && !allowedOrigin(origin)) {
     socket.destroy();
     return;
@@ -410,13 +446,15 @@ server.listen(PORT, '127.0.0.1', () => {
   if (isServer() && !DEMO) planBrowsers();
   recover();
   startTimers();
+  inboxRoutes.startInboxTimer();
   // Model prices for Settings › Usage, fetched again every 12 hours (prices.ts).
   startPrices(DATA_DIR);
   startPlanPrices(DATA_DIR);
   startReportTimers();
   startOpenModelRefresh();
-  // Every person's nightly retro task (new people too, so it checks again every hour).
-  const retro = () => { try { ensureRetro(); } catch (e) { console.error('retro:', e); } };
+  // Every person's nightly care task (retro.ts; new people too, so it checks again every hour).
+  // Care (care.ts): stuck Bots go into their owner's failure log, checked every hour too.
+  const retro = () => { try { ensureRetro(); } catch (e) { console.error('retro:', e); } try { careSweep(); } catch (e) { console.error('care:', e); } };
   retro();
   setInterval(retro, 3_600_000).unref();
   // Claude rejected an account's login: sign it in again by itself (relogin.ts); the tasks already use the next account.
@@ -428,10 +466,19 @@ server.listen(PORT, '127.0.0.1', () => {
   if (!DEMO) startPush();
   // WhatsApp chats (whatsapp.ts): the links saved before connect again. Off with TASKDESK_WHATSAPP=off.
   if (!DEMO && process.env.TASKDESK_WHATSAPP !== 'off') startWhatsApp(isMultiplayer() ? listPeople().map((p) => p.id) : [null]);
+  // The assistant chat on every messenger (channels.ts): the other adapters connect again too.
+  if (!DEMO) {
+    startChannels();
+    startTelegram();
+    startSlack();
+    startDiscord();
+    startEmail();
+  }
   // Scheduled jobs without a title get one (a small-model call each, once).
   if (!DEMO) setTimeout(() => void nameJobs().catch(() => {}), 30_000).unref();
   // Issues follow their tasks (issues.ts): title, Done on Archive, the Bots' companies as groups.
   watchTasks();
+  watchTaskApprovals();
   // To-do reminders (todos.ts): a push to the person's phones and a note in the open apps.
   if (!DEMO)
     startTodoReminders((n) => {
@@ -439,7 +486,7 @@ server.listen(PORT, '127.0.0.1', () => {
       notifyTodo(n).catch((e) => console.error(`[push] ${(e as Error).message}`));
     });
   if (!DEMO) {
-    setLoginsIo({ push: notifyPerson, chat: notifyWhatsApp });
+    setLoginsIo({ push: notifyPerson, chat: notifyChat });
     startLogins();
   }
   startAwake();
@@ -452,19 +499,21 @@ server.listen(PORT, '127.0.0.1', () => {
   });
 });
 
-// Server mode: a stop or restart of the service (deploy, `systemctl restart`) lets each working agent finish its current
-// tool call first, then ends its session; recover() resumes it after the start. The web UI keeps answering meanwhile
-// (new messages wait for the restart). TASKDESK_DRAIN_SECONDS (default 120) caps the wait; deploy/taskdesk.service
+// Server mode: a stop or restart of the service (deploy, `systemctl restart`) lets go of each session that runs behind
+// the relay (deploy/taskdesk-relay.mjs): Claude Code, Codex and Antigravity go on in their units and recover() attaches
+// to them again after the start (`detach`/`reattach` in runner.ts). Other sessions (incognito, other places) finish their
+// current tool call first and end; recover() resumes them. The web UI keeps answering meanwhile
+// (new messages wait for the restart). TASKDESK_DRAIN_SECONDS (default 30) caps the wait; deploy/taskdesk.service
 // gives the service TimeoutStopSec on top of it. A second signal ends at once. The Mac keeps its old behavior.
 if (isServer()) {
   let stopping = false;
   const onStop = (sig: NodeJS.Signals) => {
     if (stopping) process.exit(0);
     stopping = true;
-    const secs = Number(process.env.TASKDESK_DRAIN_SECONDS ?? 120);
+    const secs = Number(process.env.TASKDESK_DRAIN_SECONDS ?? 30);
     console.log(`${sig}: ending sessions after their current tool call (at most ${secs}s)`);
     void drain(Math.max(0, secs) * 1000)
-      .then((r) => console.log(`Stopped: ${r.parked} session(s) at a safe point, ${r.forced} in a tool call; they go on after the start.`))
+      .then((r) => console.log(`Stopped: ${r.detached} session(s) keep running in their unit and are attached again after the start; ${r.parked} at a safe point, ${r.forced} in a tool call go on after the start.`))
       .catch((e) => console.error(`drain: ${(e as Error).message}`))
       // Then the server browser closes properly (fresh sign-ins are written to the profile), at most 8 s.
       .then(() => Promise.race([stopBrowsers().catch(() => {}), new Promise((r) => setTimeout(r, 8_000))]))

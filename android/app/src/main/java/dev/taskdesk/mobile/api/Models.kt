@@ -1,5 +1,6 @@
 package dev.taskdesk.mobile.api
 
+import dev.taskdesk.mobile.PeopleTask
 import dev.taskdesk.mobile.ViewTask
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -31,27 +32,45 @@ data class TaskItem(
     val route: Route? = null,
     /** The open to-dos of the newest done card (server Task.openTodos): the To-dos page lists them too. */
     val openTodos: List<OpenTodo>? = null,
-    val owner: String? = null,
+    override val owner: String? = null,
+    /** Multiplayer: the people who follow a task a Bot started (server store.ts `followersOf`): its cards reach them. */
+    override val followers: List<String>? = null,
+    /** Priority (server Task.priority, ms epoch): pinned at the top, an amber bolt, its cards push as urgent. Active
+     *  while `until` is null or ahead (`isPriority`, Priority.kt). */
+    val priority: PriorityMark? = null,
     /** A Bot's work list (web/worklist.ts): its one-off work; the routines are `workflow`. */
     val work: List<WorkItem>? = null,
-) : ViewTask {
+    /** The pages an agent opened in the preview (server Task.previews, newest first, at most 8): Previews.kt. */
+    val previews: List<PreviewRef>? = null,
+    /** Waiting for room (server/placement.ts): neither the server nor the person's computer has room; Start now starts it on the server. */
+    val placeWait: PlaceWait? = null,
+) : ViewTask, PeopleTask {
+    @Serializable data class PriorityMark(val at: Double = 0.0, val until: Double? = null)
+    /** One page of the preview: a task's file (`/preview/…`) or a web address, the agent's label, when (ms). */
+    @Serializable data class PreviewRef(val url: String = "", val label: String = "", val at: Double = 0.0)
+    @Serializable data class PlaceWait(val since: Double = 0.0, val reason: String = "")
     /** One item of a Bot's work list. `status`: backlog | doing | done. */
     @Serializable data class WorkItem(val id: String = "", val title: String = "", val status: String = "backlog", val note: String? = null, val from: String? = null, val url: String? = null, val createdAt: Double = 0.0, val updatedAt: Double = 0.0, val doneAt: Double? = null)
-    @Serializable data class OpenTodo(val i: Int = 0, val text: String = "", val due: String? = null, val group: String? = null, val agentTask: String? = null)
+    @Serializable data class OpenTodo(val i: Int = 0, val text: String = "", val due: String? = null, val group: String? = null, val agentTask: String? = null, val remind: List<Int>? = null)
     @Serializable data class Route(val pick: String? = null)
     @Serializable data class Workflow(val jobs: List<Job> = emptyList()) {
         /** `about`: what each run checks, in plain words; `last`: how the last run ended (quiet | report | failed). */
         @Serializable data class Job(val cron: String = "", val id: String? = null, val title: String? = null, val prompt: String? = null, val about: String? = null, val nextRunAt: Double? = null, val paused: Double? = null, val last: Last? = null)
         @Serializable data class Last(val at: Double = 0.0, val end: String = "report", val text: String = "")
     }
-    @Serializable data class BotRef(val name: String? = null)
+    /** A Bot: its name and, on a shared server, its team, manager and who it asks (`notify`: manager | team). */
+    @Serializable data class BotRef(val name: String? = null, val team: List<String>? = null, val manager: String? = null, val notify: String? = null)
     @Serializable data class NowLine(val text: String = "", val step: Int? = null, val of: Int? = null)
 
     override val hasWorkflow: Boolean get() = !workflow?.jobs.isNullOrEmpty()
     override val isBot: Boolean get() = bot != null
+    override val botTeam: List<String>? get() = bot?.team
+    override val botManager: String? get() = bot?.manager
+    override val botNotify: String? get() = bot?.notify
     /** The lists sort by it, newest on top: a task keeps its place while it stays in a list. */
     val listTime: Double get() = viewAt ?: updatedAt
     val archivedTime: Double get() = archivedAt ?: updatedAt
+    fun isPriority(now: Double = System.currentTimeMillis().toDouble()): Boolean = dev.taskdesk.mobile.Priority.isOn(priority, now)
     val folderName: String get() = if (incognito == true) "Incognito" else cwd.trimEnd('/').substringAfterLast('/')
 
     val pendingLabel: String?
@@ -120,6 +139,8 @@ data class ChatEvent(
     val dir: String? = null,
     /** user rows: who wrote it (person, coordinator, system, orchestrator) and how (continue, wait) */
     val by: String? = null,
+    /** Multiplayer: who typed a message (a person id). */
+    val person: String? = null,
     val mode: String? = null,
     val explain: Boolean? = null,
     val asks: Boolean? = null,
@@ -127,6 +148,10 @@ data class ChatEvent(
     val voice: VoiceMeta? = null,
     /** Images and videos of a card (paths on the Taskdesk machine, read through /media?path=). */
     val media: List<String>? = null,
+    /** The step list's tools (TaskCreate, TaskUpdate, TodoWrite) keep their input and result (server/mobile.ts
+     *  slimEvents), so the app builds the same steps as the web (PlanRules.kt). */
+    val args: String? = null,
+    val result: String? = null,
 )
 
 /** A folder for a new task (GET /api/folders). */
@@ -135,13 +160,40 @@ data class ChatEvent(
 }
 
 /** Where an agent runs (GET /api/places): "auto", this server, another machine, the person's Mac. */
-@Serializable data class Place(val id: String = "", val name: String = "", val default: Boolean = false)
+@Serializable data class Place(
+    val id: String = "",
+    val name: String = "",
+    val default: Boolean = false,
+    /** Unarchived tasks that run there (Settings › Devices and places); null for Auto. */
+    val tasks: Int? = null,
+    val status: Status? = null,
+) {
+    @Serializable data class Status(val ok: Boolean = true, val memAvailableMb: Double? = null, val memTotalMb: Double? = null, val error: String? = null)
+    val isAuto: Boolean get() = id == "auto"
+    /** The line under its name: how much memory is free there, or why it cannot be reached. */
+    val subtitle: String get() {
+        val s = status ?: return ""
+        if (!s.ok) return s.error ?: "Not reachable"
+        if (s.memAvailableMb != null && s.memTotalMb != null) return "%.1f of %.0f GB free".format(s.memAvailableMb / 1024, s.memTotalMb / 1024)
+        return ""
+    }
+}
+
+/** GET /api/mesh: is the Taskdesk network on, and the person's devices on it (server/mesh.ts). */
+@Serializable data class MeshPage(val on: Boolean = false, val devices: List<MeshDevice> = emptyList())
+@Serializable data class MeshDevice(val id: String = "", val name: String = "", val ip: String? = null, val online: Boolean = false, val lastSeen: String? = null)
+/** POST /api/mesh/join: a one-time code (valid once, until `expires`). */
+@Serializable data class MeshJoin(val code: String = "", val expires: String = "")
 
 /** Who the phone acts as (GET /api/me), with the person's own switches the phone may change. */
 @Serializable data class Me(
     val person: String? = null,
     val name: String? = null,
+    /** Multiplayer: an admin also owns the tasks without an owner (from before multiplayer). */
+    val admin: Boolean? = null,
     val multiplayer: Boolean = false,
+    /** The app adds Claude accounts and provider keys here (a single computer or a shared server); null from an older server: shared server only. */
+    val addsAccounts: Boolean? = null,
     val workingChip: Boolean = false,
     /** Voice input (the mic); null from an older server: on. */
     val voice: Boolean? = null,
@@ -162,10 +214,20 @@ data class ChatEvent(
     val status: String = "",
     val usage: List<Window>? = null,
     val limitedUntil: Double? = null,
+    /** The name of its key (OpenRouter, an API endpoint); null: it needs none. */
+    val key: String? = null,
+    /** Signs in with an account of its own ("ChatGPT", "Google") in a terminal instead of a key. */
+    val signIn: String? = null,
 ) {
     @Serializable data class Window(val group: String = "", val window: String = "", val pct: Double = 0.0, val resetsAt: Double? = null)
 }
 @Serializable data class ProvidersPage(val providers: List<ProviderUsage> = emptyList())
+
+/** One "add a Claude account" sign-in on a shared server (accounts.ts `SetupView`, the web's `AddFlow`).
+ *  `state`: starting | url | code-sent | done | failed | cancelled. */
+@Serializable data class AddAccountFlow(val id: String = "", val state: String = "", val url: String? = null, val message: String? = null) {
+    val running: Boolean get() = state == "starting" || state == "url" || state == "code-sent"
+}
 
 /** A Claude account and its usage (GET /api/accounts; never a token). */
 @Serializable data class AccountUsage(
@@ -193,6 +255,8 @@ data class ChatEvent(
     val notes: String? = null,
     val group: String? = null,
     val due: String? = null,
+    /** Reminder steps: minutes before the due time (web/todos.ts `REMIND_STEPS`); the due time itself always reminds. */
+    val remind: List<Int>? = null,
     val done: Boolean? = null,
     val doneAt: Double? = null,
     val taskId: String? = null,
@@ -200,6 +264,45 @@ data class ChatEvent(
     val agentTask: String? = null,
     val at: Double = 0.0,
 )
+/** One issue (server/issues.ts `Issue`, GET /api/issues). `assignee`: a person id, "agent" or null (nobody yet). */
+@Serializable data class Issue(
+    val id: String = "",
+    /** "TD-12": the group's key and a number. */
+    val key: String = "",
+    val text: String = "",
+    val notes: String? = null,
+    /** backlog | todo | progress | review | done | canceled */
+    val status: String = "backlog",
+    /** 0 none, 1 urgent, 2 high, 3 medium, 4 low. */
+    val priority: Int = 0,
+    val labels: List<String> = emptyList(),
+    val group: String? = null,
+    val assignee: String? = null,
+    val creator: String = "",
+    val due: String? = null,
+    /** Reminder steps, minutes before the due time (server/todos.ts sends them). */
+    val remind: List<Int>? = null,
+    val doneAt: Double? = null,
+    /** The task it came from. */
+    val taskId: String? = null,
+    /** The task an agent does it in. */
+    val agentTask: String? = null,
+    val order: Double = 0.0,
+    val at: Double = 0.0,
+    val updatedAt: Double = 0.0,
+)
+@Serializable data class IssueGroup(val id: String = "", val name: String = "", val color: String = "", val key: String = "")
+@Serializable data class IssueLabel(val name: String = "", val color: String = "")
+@Serializable data class IssuePerson(val id: String = "", val name: String = "")
+/** GET /api/issues: the issues the person sees, their groups, the labels in use, the people and who "me" is. */
+@Serializable data class IssueList(
+    val issues: List<Issue> = emptyList(),
+    val groups: List<IssueGroup> = emptyList(),
+    val labels: List<IssueLabel> = emptyList(),
+    val people: List<IssuePerson> = emptyList(),
+    val me: String = "",
+)
+
 @Serializable data class TodosPage(val todos: List<OwnTodo> = emptyList(), val groups: List<TodoGroup> = emptyList())
 
 /** One Bot with its stats (GET /api/bots, server bots.ts). */
@@ -232,7 +335,7 @@ data class ChatEvent(
     val sending: Boolean = true,
     val offers: Boolean = true,
     val reports: List<BugReportRow> = emptyList(),
-    /** Where "Take it to GitHub" opens the issue, e.g. "linedesk/taskdesk". */
+    /** Where "Take it to GitHub" opens the issue, e.g. "taskdeskdev/taskdesk". */
     val repo: String? = null,
     /** The person's GitHub login, null when not signed in (the agent then asks). */
     val github: String? = null,

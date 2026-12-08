@@ -1,24 +1,61 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api, type Upload } from './api.ts';
 import { I } from './icons.tsx';
-import { Lightbox } from './Lightbox.tsx';
-import { dropSpot, fileLine, imageRef, moveRef, refParts } from './imagerefs.ts';
+import { Lightbox, mediaSrc } from './Lightbox.tsx';
+import { dropSpot, fileLine, imageRef, moveRef, refParts, snapSelection } from './imagerefs.ts';
+import { pickBlock, pickName, type Picked } from './picker.ts';
 
-type Item = { key: string; name: string; size: number; preview?: string; upload?: Upload; error?: string };
+/** `pick`: an element picked in the preview (picker.ts); the image is its screenshot. */
+type Item = { key: string; name: string; size: number; preview?: string; upload?: Upload; error?: string; pick?: Picked; pickOnly?: boolean };
 
 const kb = (n: number) => (n < 1024 * 1024 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
 
 /** What the composer does when images come and go: put "[image #n]" into its text, take it out again (imagerefs.ts). */
 type RefHooks = { onImage?: (n: number) => void; onImageRemoved?: (n: number) => void };
 
+/** What the reply box keeps of its uploaded files (local storage, per task), so a reload or another task in between
+ *  does not lose them while the draft's "[image #n]" still names them. Files still uploading are not kept. */
+type Kept = { name: string; size: number; image: boolean; upload: Upload; pick?: Picked };
+export const keptKey = (taskId: string) => `files:${taskId}`;
+
+function readKept(key?: string): Item[] {
+  if (!key) return [];
+  try {
+    const list = JSON.parse(localStorage.getItem(key) ?? '[]') as Kept[];
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((k) => k && typeof k.upload?.path === 'string')
+      .map((k, i) => ({ key: `kept-${i}-${k.upload.path}`, name: k.name, size: k.size, upload: k.upload, preview: k.image ? mediaSrc(k.upload.path) : undefined, ...(k.pick ? { pick: k.pick } : {}) }));
+  } catch {
+    return [];
+  }
+}
+
+function writeKept(key: string, items: Item[]) {
+  const list: Kept[] = items.filter((it) => it.upload).map((it) => ({ name: it.name, size: it.size, image: !!it.preview, upload: it.upload!, ...(it.pick ? { pick: it.pick } : {}) }));
+  try {
+    if (list.length) localStorage.setItem(key, JSON.stringify(list));
+    else localStorage.removeItem(key);
+  } catch {
+    // storage blocked
+  }
+}
+
+const revoke = (url?: string) => url?.startsWith('blob:') && URL.revokeObjectURL(url);
+
 /** Files the person drops, pastes or picks for a message. They upload at once; the message then names their paths
  *  (images with their number, so "[image #2]" in the text names one file). */
-export function useAttachments(hooks: RefHooks = {}) {
+export function useAttachments(hooks: RefHooks = {}, keep?: string) {
   const hooksRef = useRef(hooks);
   hooksRef.current = hooks;
+  const [items, setItems] = useState<Item[]>(() => readKept(keep));
   // How many images are attached now: an image added gets the next number at once (before React renders).
-  const imageCount = useRef(0);
-  const [items, setItems] = useState<Item[]>([]);
+  const imageCount = useRef(-1);
+  if (imageCount.current < 0) imageCount.current = items.filter((it) => it.preview).length;
+  // `keep`: the uploaded files stay in local storage under this key until the message is sent or they are removed.
+  useEffect(() => {
+    if (keep) writeKept(keep, items);
+  }, [keep, items]);
   const [dragging, setDragging] = useState(false);
   // The composer's image open in the lightbox (its index among the images) and where its tile sits.
   const [open, setOpen] = useState<{ i: number; from: DOMRect } | null>(null);
@@ -27,11 +64,11 @@ export function useAttachments(hooks: RefHooks = {}) {
   // Each upload's promise: a message can be sent before its uploads end (see `settled`).
   const uploads = useRef(new Map<string, Promise<Upload | null>>());
 
-  const add = useCallback((files: FileList | File[] | null) => {
+  const add = useCallback((files: FileList | File[] | null, opts: { pick?: Picked } = {}) => {
     for (const file of Array.from(files ?? [])) {
       const key = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const preview = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
-      setItems((list) => [...list, { key, name: file.name || 'Pasted image', size: file.size, preview }]);
+      setItems((list) => [...list, { key, name: file.name || 'Pasted image', size: file.size, preview, ...(opts.pick ? { pick: opts.pick } : {}) }]);
       if (preview) hooksRef.current.onImage?.(++imageCount.current);
       const p = api.upload(file).then(
         (u) => (setItems((list) => list.map((it) => (it.key === key ? { ...it, upload: u } : it))), u),
@@ -39,6 +76,12 @@ export function useAttachments(hooks: RefHooks = {}) {
       );
       uploads.current.set(key, p);
     }
+  }, []);
+
+  /** An element picked without a screenshot (out of view, or a page Taskdesk cannot take a picture of): a chip only. */
+  const addPick = useCallback((pick: Picked) => {
+    const key = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    setItems((list) => [...list, { key, name: pick.selector, size: 0, pick, pickOnly: true }]);
   }, []);
 
   const remove = (key: string) => {
@@ -51,7 +94,7 @@ export function useAttachments(hooks: RefHooks = {}) {
     }
     setItems((list) => {
       const it = list.find((x) => x.key === key);
-      if (it?.preview) URL.revokeObjectURL(it.preview);
+      revoke(it?.preview);
       uploads.current.delete(key);
       return list.filter((x) => x.key !== key);
     });
@@ -68,7 +111,7 @@ export function useAttachments(hooks: RefHooks = {}) {
     setItems((list) =>
       list.filter((it) => {
         if (!keys.has(it.key)) return true;
-        if (it.preview) URL.revokeObjectURL(it.preview);
+        revoke(it.preview);
         uploads.current.delete(it.key);
         return false;
       }),
@@ -77,21 +120,27 @@ export function useAttachments(hooks: RefHooks = {}) {
   const clear = () => {
     setOpen(null);
     imageCount.current = 0;
-    items.forEach((it) => it.preview && URL.revokeObjectURL(it.preview));
+    items.forEach((it) => revoke(it.preview));
     uploads.current.clear();
     setItems([]);
   };
 
-  const uploading = items.some((it) => !it.upload && !it.error);
+  const uploading = items.some((it) => !it.upload && !it.error && !it.pickOnly);
   const ready = items.filter((it) => it.upload);
 
   /** The message text with the uploaded files listed for the agent. */
   // An image's number is its place among the images, as on its tile.
   const numberOf = (it: Item) => (it.preview ? items.filter((x) => x.preview).indexOf(it) + 1 : undefined);
+  // The picked elements' block (picker.ts), between the text and the file list; an element whose screenshot did not
+  // upload is still described, without an image number.
+  const picksOf = (list: Item[], uploaded: (it: Item) => boolean) =>
+    pickBlock(list.filter((it) => it.pick).map((it) => ({ pick: it.pick!, n: uploaded(it) ? (numberOf(it) ?? 0) : 0 })));
+  const withPicks = (text: string, block: string) => (block ? `${text}\n\n${block}`.trim() : text);
   const compose = (text: string) => {
-    if (!ready.length) return text;
+    const withBlock = withPicks(text, picksOf(items, (it) => !!it.upload));
+    if (!ready.length) return withBlock;
     const list = ready.map((it) => fileLine(it.upload!.path, numberOf(it))).join('\n');
-    return `${text}\n\nAttached files (open them with the Read tool):\n${list}`.trim();
+    return `${withBlock}\n\nAttached files (open them with the Read tool):\n${list}`.trim();
   };
 
   /**
@@ -99,16 +148,16 @@ export function useAttachments(hooks: RefHooks = {}) {
    * end: the UI moves on at once, the send waits for this in the background.
    */
   const settled = () => {
-    const pending = items
-      .filter((it) => !it.error)
-      .map((it) => {
-        const n = numberOf(it);
-        return Promise.resolve(it.upload ?? uploads.current.get(it.key) ?? null).then((u) => (u ? fileLine(u.path, n) : null));
-      });
+    const live = items.filter((it) => !it.error && !it.pickOnly);
+    const pending = live.map((it) => Promise.resolve(it.upload ?? uploads.current.get(it.key) ?? null));
+    const snapshot = items;
     return async (text: string) => {
-      const done = (await Promise.all(pending)).filter((l): l is string => !!l);
-      if (!done.length) return text;
-      return `${text}\n\nAttached files (open them with the Read tool):\n${done.join('\n')}`.trim();
+      const got = await Promise.all(pending);
+      const up = new Map(live.map((it, i) => [it.key, got[i]] as const));
+      const withBlock = withPicks(text, picksOf(snapshot, (it) => !!up.get(it.key)));
+      const done = live.map((it) => (up.get(it.key) ? fileLine(up.get(it.key)!.path, numberOf(it)) : null)).filter((l): l is string => !!l);
+      if (!done.length) return withBlock;
+      return `${withBlock}\n\nAttached files (open them with the Read tool):\n${done.join('\n')}`.trim();
     };
   };
 
@@ -152,21 +201,54 @@ export function useAttachments(hooks: RefHooks = {}) {
     <div className="attach-row">
       {items.map((it) => {
         const status = it.error ?? (it.upload ? kb(it.size) : 'Uploading…');
+        if (it.preview && it.pick) {
+          // An element picked in the preview reads as an element (its name), with its screenshot as the thumbnail.
+          const n = images.indexOf(it);
+          return (
+            <span key={it.key} className={`attach picked${it.error ? ' bad' : ''}`} data-tip={`Element from the preview: ${it.pick.selector}${it.error ? ` · ${it.error}` : it.upload ? '' : ' · Uploading…'}`}>
+              <button type="button" className="attach-thumb" onClick={(e) => setOpen({ i: n, from: e.currentTarget.getBoundingClientRect() })} aria-label={`Open the screenshot of ${it.pick.selector}`}>
+                <img src={it.preview} alt="" draggable={false} />
+              </button>
+              <span className="attach-text">
+                <span className="attach-name"><I.pick /> {it.pick.area ? `Area in ${pickName(it.pick.selector, 20)}` : pickName(it.pick.selector)}</span>
+                <span className="attach-meta">Element {n + 1}{it.pick.text ? ` · ${it.pick.text.slice(0, 40)}` : ''}</span>
+              </span>
+              <button type="button" className="attach-x" onClick={() => remove(it.key)} data-tip="Remove" aria-label="Remove the element">
+                <I.close />
+              </button>
+            </span>
+          );
+        }
         if (it.preview) {
           const n = images.indexOf(it);
           return (
-            <span key={it.key} className={`attach-tile${it.error ? ' bad' : ''}${it.upload || it.error ? '' : ' busy'}`}>
+            <span key={it.key} className={`attach-tile${it.error ? ' bad' : ''}${it.upload || it.error ? '' : ' busy'}${it.pick ? ' picked' : ''}`}>
               <button
                 type="button"
                 className="attach-tile-open"
                 onClick={(e) => setOpen({ i: n, from: e.currentTarget.getBoundingClientRect() })}
-                data-tip={`${it.name} · ${status}`}
+                data-tip={it.pick ? `Element from the preview: ${it.pick.selector}${it.upload || it.error ? '' : ' · Uploading…'}` : `${it.name} · ${status}`}
                 aria-label={`Open ${it.name} full size`}
               >
                 <img src={it.preview} alt="" draggable={false} />
               </button>
               <span className="attach-tile-n" aria-hidden="true">{n + 1}</span>
+              {it.pick && <span className="attach-tile-pick" aria-hidden="true"><I.pick /></span>}
               <button type="button" className="attach-tile-x" onClick={() => remove(it.key)} data-tip="Remove" aria-label={`Remove ${it.name}`}>
+                <I.close />
+              </button>
+            </span>
+          );
+        }
+        if (it.pickOnly && it.pick) {
+          return (
+            <span key={it.key} className="attach picked" data-tip={`Element from the preview: ${it.pick.selector}`}>
+              <span className="attach-icon"><I.pick /></span>
+              <span className="attach-text">
+                <span className="attach-name">{it.pick.area ? `Area ${it.pick.area.width}×${it.pick.area.height}` : <>&lt;{it.pick.tag}&gt;{it.pick.text ? ` ${it.pick.text.slice(0, 40)}` : ''}</>}</span>
+                <span className="attach-meta">{it.pick.comment ? `“${it.pick.comment.slice(0, 60)}”` : 'Element, no screenshot'}</span>
+              </span>
+              <button type="button" className="attach-x" onClick={() => remove(it.key)} aria-label="Remove the element">
                 <I.close />
               </button>
             </span>
@@ -186,7 +268,7 @@ export function useAttachments(hooks: RefHooks = {}) {
         );
       })}
       {open && images[open.i] && (
-        <Lightbox paths={images.map((it) => it.preview!)} names={images.map((it) => it.name)} start={open.i} from={open.from} onClose={() => setOpen(null)} />
+        <Lightbox paths={images.map((it) => (it.preview!.startsWith('blob:') ? it.preview! : it.upload!.path))} names={images.map((it) => it.name)} start={open.i} from={open.from} onClose={() => setOpen(null)} />
       )}
     </div>
   ) : null;
@@ -194,7 +276,9 @@ export function useAttachments(hooks: RefHooks = {}) {
   const overlay = dragging ? <div className="drop-overlay">Drop files to attach</div> : null;
 
   const previews = images.map((it) => it.preview!);
-  return { add, items, ready, uploading, compose, settled, clear, removeImages, dropProps, onPaste, pick, picker, chips, overlay, previews };
+  // Per image number: the short name of the element it shows, when it is a pick (RefChips draws it as an element).
+  const pickNames = images.map((it) => (it.pick ? (it.pick.area ? "area" : pickName(it.pick.selector, 12)) : undefined));
+  return { add, addPick, items, ready, uploading, compose, settled, clear, removeImages, dropProps, onPaste, pick, picker, chips, overlay, previews, pickNames };
 }
 
 /**
@@ -219,17 +303,20 @@ const MIRROR = ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'letterSpa
  * textarea (typing, the cursor, selection, undo, dictation work as before): while the text names an attached image, its
  * own text turns transparent and a copy of it lies on top (same place, same wrapping, clicks go through) that draws the
  * text and puts a chip over each label, exactly as wide as the label. A label split over two lines shows as tinted text.
- * `images`: the attached images' previews, in their numbers' order.
+ * `images`: the attached images' previews, in their numbers' order. `picks`: per number, the name of the element it
+ * shows when it is an element picked in the preview; its chip then reads as that element (pick icon + name).
  * A chip can be dragged with the mouse (or a pen) to another place in the text: the textarea's cursor shows where it
  * lands, Esc cancels, and `onMove` gets the new text (moveRef: it lands on a word edge). A click puts the cursor after it.
  */
-export function RefChips({ target, text, images, onMove }: { target: React.RefObject<HTMLTextAreaElement | null>; text: string; images: string[]; onMove?: (text: string, caret: number) => void }) {
+export function RefChips({ target, text, images, picks = [], onMove }: { target: React.RefObject<HTMLTextAreaElement | null>; text: string; images: string[]; picks?: (string | undefined)[]; onMove?: (text: string, caret: number) => void }) {
   const box = useRef<HTMLDivElement>(null);
   const parts = refParts(text);
   const on = parts.some((p) => typeof p !== 'string' && images[p.n - 1]);
   const live = useRef({ text, onMove });
   live.current = { text, onMove };
   useChipDrag(target, box, on && !!onMove, live);
+  // Where the moving end of the selection was, and whether a key moved it last (else the mouse): for snapSelection.
+  const caret = useRef<{ focus: number | null; key: boolean }>({ focus: null, key: false });
   useLayoutEffect(() => {
     const ta = target.current;
     const el = box.current;
@@ -249,14 +336,62 @@ export function RefChips({ target, text, images, onMove }: { target: React.RefOb
       el.scrollTop = ta.scrollTop;
       for (const m of el.querySelectorAll('mark')) m.classList.toggle('split', m.getClientRects().length > 1);
     };
+    // A chip lies over its label, so the textarea's selection is hidden under it: mark the chips inside the selection.
+    const mark = () => {
+      const a = ta.selectionStart;
+      const b = ta.selectionEnd;
+      for (const m of el.querySelectorAll<HTMLElement>('mark')) {
+        const at = Number(m.dataset.at);
+        m.classList.toggle('sel', a !== b && at < b && at + Number(m.dataset.len) > a);
+      }
+    };
+    // A chip is one unit for the cursor too: arrow keys jump over it, a click or drag never leaves the cursor inside it.
+    const snap = (key: boolean) => {
+      if (document.activeElement !== ta) return;
+      const back = ta.selectionDirection === 'backward';
+      const r = snapSelection(ta.value, ta.selectionStart, ta.selectionEnd, back, key ? caret.current.focus : null);
+      if (r) ta.setSelectionRange(r.start, r.end, ta.selectionDirection);
+      caret.current.focus = ta.selectionDirection === 'backward' ? ta.selectionStart : ta.selectionEnd;
+    };
+    const onSelect = () => {
+      mark();
+      if (caret.current.key) snap(true);
+      else if (!dragging) caret.current.focus = null;
+    };
+    let dragging = false;
+    const onKey = () => {
+      if (!caret.current.key) caret.current.focus = ta.selectionDirection === 'backward' ? ta.selectionStart : ta.selectionEnd;
+      caret.current.key = true;
+    };
+    const onDown = () => {
+      caret.current.key = false;
+      dragging = true;
+    };
+    // After a mouse click or drag ends (setting the selection while the mouse still drags would break the drag).
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      snap(false);
+    };
     place();
+    mark();
     const ro = new ResizeObserver(place);
     ro.observe(ta);
     const onScroll = () => (el.scrollTop = ta.scrollTop);
     ta.addEventListener('scroll', onScroll);
+    ta.addEventListener('selectionchange', onSelect);
+    document.addEventListener('selectionchange', onSelect);
+    ta.addEventListener('keydown', onKey);
+    ta.addEventListener('pointerdown', onDown);
+    window.addEventListener('pointerup', onUp);
     return () => {
       ro.disconnect();
       ta.removeEventListener('scroll', onScroll);
+      ta.removeEventListener('selectionchange', onSelect);
+      document.removeEventListener('selectionchange', onSelect);
+      ta.removeEventListener('keydown', onKey);
+      ta.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('pointerup', onUp);
       ta.classList.remove('refs-on');
     };
   });
@@ -277,10 +412,17 @@ export function RefChips({ target, text, images, onMove }: { target: React.RefOb
         return (
           <mark key={i} data-at={at} data-len={label.length}>
             <span className="ref-label">{label}</span>
-            <span className="ref-chip">
-              <img src={src} alt="" />
-              {`image #${p.n}`}
-            </span>
+            {picks[p.n - 1] ? (
+              <span className="ref-chip pick">
+                <I.pick />
+                {picks[p.n - 1]}
+              </span>
+            ) : (
+              <span className="ref-chip">
+                <img src={src} alt="" />
+                {`image #${p.n}`}
+              </span>
+            )}
           </mark>
         );
       })}

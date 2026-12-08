@@ -17,11 +17,18 @@ struct TaskDetailView: View {
     @State private var topicOpen = Self.demoTopicOpen
     /// The globe in the toolbar: the server browser's live view, on the tab it has open.
     @State private var showBrowser = false
+    /// The pages the agent opened in the preview (Previews.swift): the one page, or their list.
+    @State private var showPreviews = false
     /// Two pages on screen (TaskListView): the browser opens on the right page, this chat moves to the left one.
     @Environment(\.browserBeside) private var browserBeside
     /// Sent replies that the chat from the Mac does not show yet: they show at once, marked "Sending…".
     @State private var outbox: [Outgoing] = []
     @State private var draft: String
+    /// Reply to one earlier message (Quote.swift, like WhatsApp): the quote above the reply box until it is sent or
+    /// removed, kept per task next to the draft.
+    @State private var quote: QuoteDrafts.Saved?
+    /// Bumped by a tap on a quote: the chat scrolls to that message.
+    @State private var quoteJump: (id: String, n: Int)?
     @StateObject private var files = AttachmentDraft()
     @State private var sending = false
     @State private var error: String?
@@ -67,6 +74,7 @@ struct TaskDetailView: View {
         self.next = next
         _events = State(initialValue: ChatCache.get(taskId) ?? [])
         _draft = State(initialValue: Drafts.get(taskId))
+        _quote = State(initialValue: QuoteDrafts.get(taskId))
     }
 
     private struct Outgoing: Identifiable {
@@ -145,7 +153,7 @@ struct TaskDetailView: View {
         var out: [String: PastAnswer] = [:]
         var open: [ChatEvent] = []
         for e in events {
-            if e.kind == "ask", e.answered == true, e.closed == nil { open.append(e) }
+            if e.kind == "ask", e.answered == true, e.closed == nil, e.proposal == nil { open.append(e) }
             else if e.kind == "user", e.by != "system", e.by != "orchestrator", e.explain != true, !open.isEmpty {
                 let t = Attachments.split(e.text ?? "").body
                 // A side question the card stayed open for (stamped `asks`) answers no card: the pick after it does.
@@ -210,6 +218,8 @@ struct TaskDetailView: View {
         for (i, e) in events.enumerated() {
             if isReply(e), !held.isEmpty { out += held; held = [] }
             if picks.contains(e.id), e.queued != true { continue }
+            // The step list's own tool calls: the steps line above the reply box shows them (Steps.swift).
+            if e.kind == "tool", Plan.tools.contains(e.name ?? "") { continue }
             guard !pinned.contains(e.id), !(e.kind == "user" && e.by == "system"), e.kind != "status" else { continue }
             if e.kind == "tool", case let .tools(list)? = out.last {
                 out[out.count - 1] = .tools(list + [e])
@@ -257,6 +267,9 @@ struct TaskDetailView: View {
         return out
     }
 
+    /// The agent's step list (Plan.swift), the same rules as the web's.
+    private var steps: [PlanItem]? { Plan.of(events) }
+
     private var isWorking: Bool { task?.busy == true || task?.status == "working" || outbox.contains { $0.accepted } }
     private var showSkeleton: Bool { !loaded && events.isEmpty && firstMessage == nil }
 
@@ -297,6 +310,7 @@ struct TaskDetailView: View {
                     let answers = answeredBy
                     let asked = askAnswers
                     let dones = doneAnswers
+                    let picks = pickMessages
                     ForEach(visibleRows) { r in
                         switch r {
                         case let .event(e) where (e.kind == "ask" || e.kind == "done") && !e.id.hasPrefix(Self.localPrefix):
@@ -316,12 +330,15 @@ struct TaskDetailView: View {
                         case let .event(e): EventView(event: e, author: author(e), answeredBy: answers[e.id], owner: teammate?.name,
                                                       sendingNow: sendingNow.contains(e.id),
                                                       sendNow: e.queued == true ? { queuedAction("send-now", e) } : nil,
-                                                      cancelQueued: e.queued == true ? { queuedAction("cancel-queued", e) } : nil)
+                                                      cancelQueued: e.queued == true ? { queuedAction("cancel-queued", e) } : nil,
+                                                      reply: quotable(e, picks: picks) ? { startQuote(e) } : nil,
+                                                      showQuote: { q in showQuoted(q) })
                         case let .tools(list): ToolGroup(tools: list)
                         }
                     }
                     if isWorking { workingLine }
                     if let t = task, t.pending == "limit", t.status == "input" { limitRow(login: t.limitLogin == true) }
+                    if let t = task, !t.busy, t.status == "input", t.pending == "error" || t.pending == "stopped" { resumeLine(error: t.pending == "error") }
                     if dockIds.isEmpty, replyArchive { replyArchiveRow }
                     // The open card, at the end of the chat: it scrolls with the messages like any of them.
                     if !dockIds.isEmpty {
@@ -359,6 +376,12 @@ struct TaskDetailView: View {
                 }
             }
             .onChange(of: cardJump) { _, _ in withAnimation(.snappy) { proxy.scrollTo("card", anchor: .top) } }
+            // A tap on a quote: the quoted message in the middle of the screen (an older page loads first).
+            .onChange(of: quoteJump?.n) { _, _ in
+                guard let id = quoteJump?.id else { return }
+                if let i = rows.firstIndex(where: { $0.id == id }), rows.count - i > shown { shown = rows.count - i + 5 }
+                DispatchQueue.main.async { withAnimation(.snappy) { proxy.scrollTo(id, anchor: .center) } }
+            }
             .task(id: loaded) {
                 guard loaded else { return }
                 try? await Task.sleep(for: .milliseconds(150))
@@ -369,6 +392,8 @@ struct TaskDetailView: View {
                 #if DEBUG
                 // `-demoScrollTop 1`: the chat scrolled to its start (the line back to the card shows).
                 if UserDefaults.standard.bool(forKey: "demoScrollTop") { try? await Task.sleep(for: .milliseconds(400)); proxy.scrollTo("top", anchor: .top) }
+                // `-demoQuote <event id>`: that message quoted above the reply box (no keyboard), for the screenshots.
+                if let q = UserDefaults.standard.string(forKey: "demoQuote"), let e = events.first(where: { $0.id == q }) { startQuote(e, focus: false) }
                 #endif
             }
         }
@@ -378,6 +403,9 @@ struct TaskDetailView: View {
                 // Offline: view only. The cards and the reply box show, but nothing can be picked or sent.
                 Group {
                     dockArea
+                    // The agent's steps (Claude Code's own list), from two on, while one is open.
+                    // Only while the agent works, like the web (web/Chat.tsx): an idle task has no step in progress to show.
+                    if isWorking, let s = steps, Plan.shows(s) { StepStrip(plan: s).padding(.horizontal, 12) }
                     composer
                 }
                 .disabled(store.offline)
@@ -434,6 +462,13 @@ struct TaskDetailView: View {
                     }
                 }
             }
+            // The pages the agent opened in the preview (on the web: the pane next to the chat).
+            if let p = task?.previews, !p.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showPreviews = true } label: { Label(p.count == 1 ? "Preview" : "Previews (\(p.count))", systemImage: "macwindow") }
+                        .keyboardShortcut("v", modifiers: [.command, .shift])
+                }
+            }
             if store.hasBrowser {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { if let browserBeside { browserBeside(nil) } else { showBrowser = true } } label: { Label("Server browser", systemImage: "globe") }
@@ -455,8 +490,18 @@ struct TaskDetailView: View {
         // A card that asks for a written answer: the reply box is its field (its placeholder says so). No keyboard by
         // itself: on a phone it would cover the dock and the options.
         // Leaving the task stops the pending "Up next" (it would open another task later).
+        .fullScreenCover(isPresented: $showPreviews) { PreviewsSheet(previews: task?.previews ?? [], api: store.api) }
         .fullScreenCover(isPresented: $showBrowser) { if let api = store.api { LiveBrowserView(api: api, url: nil) } }
         .task { await load(); await store.loadPlaces() }
+        #if DEBUG
+        // Screenshots: `-demoPreviews 1` opens the task's previews once they are in (`-demoPreviewPage <n>` one of them).
+        .task {
+            guard UserDefaults.standard.bool(forKey: "demoPreviews") else { return }
+            var tries = 0
+            while (task?.previews ?? []).isEmpty, tries < 40 { try? await Task.sleep(for: .milliseconds(250)); tries += 1 }
+            if !(task?.previews ?? []).isEmpty { showPreviews = true }
+        }
+        #endif
         .onAppear {
             poll = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { _ in Task { @MainActor in await load() } }
             #if DEBUG
@@ -517,6 +562,31 @@ struct TaskDetailView: View {
         }
         .onDisappear { poll?.invalidate() }
         .onChange(of: draft) { _, t in Drafts.set(taskId, t) }
+        .onChange(of: quote) { _, q in QuoteDrafts.set(taskId, q) }
+    }
+
+    // MARK: Reply to one message (Quote.swift)
+
+    /// The messages a reply can quote: the agent's and the people's as the chat shows them (no picks, no system lines,
+    /// no reply that is still on its way).
+    private func quotable(_ e: ChatEvent, picks: Set<String>) -> Bool {
+        guard !e.id.hasPrefix(Self.localPrefix), !e.id.hasPrefix(VoiceOutbox.prefix) else { return false }
+        guard e.kind == "assistant" || (e.kind == "user" && e.by != "system" && e.by != "orchestrator" && !picks.contains(e.id)) else { return false }
+        return !Quotes.excerpt(e.text ?? "").isEmpty
+    }
+
+    /// Reply (a message's menu): the quote goes above the reply box, and the box gets the keyboard.
+    private func startQuote(_ e: ChatEvent, focus: Bool = true) {
+        let who = Quotes.who(kind: e.kind, by: e.by, person: e.person, me: store.me?.person) { store.personName($0) ?? $0 }
+        withAnimation(.snappy) { quote = .init(quote: Quote(who: who, excerpt: Quotes.excerpt(e.text ?? "")), eventId: e.id) }
+        if focus { focused = true }
+    }
+
+    /// A tap on a quote: the chat scrolls to that message (by id, else the newest message with that excerpt).
+    private func showQuoted(_ q: Quote, id: String? = nil) {
+        let target = id.flatMap { i in events.contains { $0.id == i } ? i : nil } ?? Quotes.source(events.filter { $0.kind == "user" || $0.kind == "assistant" }, q)?.id
+        guard let target else { return }
+        quoteJump = (target, (quoteJump?.n ?? 0) + 1)
     }
 
     // MARK: Views
@@ -526,14 +596,26 @@ struct TaskDetailView: View {
         HStack(spacing: 8) {
             Circle().fill(Palette.live).frame(width: 7, height: 7)
             let busy = task?.busy == true || outbox.contains { $0.accepted }
-            if busy, let now = task?.now {
+            if let wait = task?.placeWait, task?.busy != true {
+                // Waiting for room (server/placement.ts): the web's chip and its Start now.
+                Text(wait.reason.isEmpty ? "Waiting for room" : "Waiting for room: \(wait.reason)").font(.footnote).foregroundStyle(Palette.inkMuted).lineLimit(2)
+            } else if busy, let now = task?.now {
                 Text(now.text).font(.footnote).foregroundStyle(Palette.inkMuted).lineLimit(1)
                 if let step = now.stepText { Text("· \(step)").font(.caption).foregroundStyle(Palette.inkFaint).fixedSize() }
             } else {
                 Text(busy ? "Working…" : "Waiting for the orchestrator…").font(.footnote).foregroundStyle(Palette.inkMuted)
             }
             Spacer(minLength: 6)
-            if task?.busy == true {
+            if task?.placeWait != nil, task?.busy != true {
+                Button { Task { await store.run(taskId, "start-now") } } label: {
+                    Label("Start now", systemImage: "play.fill").font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10).frame(height: 26)
+                        .overlay(Capsule().strokeBorder(Palette.line, lineWidth: 1))
+                        .foregroundStyle(Palette.ink)
+                }
+                .buttonStyle(PressStyle())
+                .accessibilityHint("Starts the task on the server now")
+            } else if task?.busy == true {
                 Button { Task { await store.run(taskId, "stop") } } label: {
                     Label("Stop", systemImage: "stop.fill").font(.caption.weight(.semibold))
                         .padding(.horizontal, 10).frame(height: 26)
@@ -543,6 +625,23 @@ struct TaskDetailView: View {
                 .buttonStyle(PressStyle())
                 .accessibilityHint("Stops the agent")
             }
+        }
+    }
+
+    /// The agent stopped (the person's Stop, or an error it could not get past after its own tries): Resume lets it go
+    /// on where it was (POST /api/tasks/:id/resume), the web's "The agent stopped · Resume X" line.
+    private func resumeLine(error: Bool) -> some View {
+        HStack(spacing: 8) {
+            Text(error ? "The agent stopped after an error" : "The agent stopped").font(.footnote).foregroundStyle(Palette.inkMuted)
+            Spacer(minLength: 6)
+            Button { Task { await store.run(taskId, "resume") } } label: {
+                Label("Resume", systemImage: "play.fill").font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10).frame(height: 26)
+                    .overlay(Capsule().strokeBorder(Palette.line, lineWidth: 1))
+                    .foregroundStyle(Palette.ink)
+            }
+            .buttonStyle(PressStyle())
+            .accessibilityHint("Lets the agent go on where it stopped")
         }
     }
 
@@ -809,6 +908,11 @@ struct TaskDetailView: View {
         VStack(spacing: 4) {
             if let error { Text(error).font(.caption).foregroundStyle(Palette.danger) }
             DictationStatus(dictation: dictation, quietWhileRecording: true)
+            if let q = quote {
+                QuoteBlock(quote: q.quote, onTap: { showQuoted(q.quote, id: q.eventId) }, onRemove: { withAnimation(.snappy) { quote = nil } })
+                    .padding(.horizontal, 4)
+                    .transition(.opacity)
+            }
             // The files and the typed text stay in view while recording: they go with the voice reply.
             AttachmentChips(files: files)
             if voice.phase != .idle, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -928,9 +1032,23 @@ struct TaskDetailView: View {
         }
     }
 
-    /// Moving to another place: the owner's alone (server/authz.ts), so it shows only on my own tasks. Later and Archive
-    /// are in the top bar.
+    /// Priority and moving to another place: the owner's alone (server/authz.ts), so they show only on my own tasks.
+    /// Later and Archive are in the top bar.
     @ViewBuilder private func ownerActions(_ t: TaskItem) -> some View {
+        // Priority: pinned on top of its list with an amber ⚡, its cards push as time-sensitive (server routes/tasks.ts).
+        // The same choices as the web (web/priority.ts PRIORITY_CHOICES).
+        Section {
+            if t.isPriority {
+                Button("Priority off", systemImage: "bolt.slash") { setPriority(nil) }
+            } else {
+                Menu {
+                    Button("Until I turn it off", systemImage: "bolt.fill") { setPriority(0) }
+                    Button("For 1 hour", systemImage: "clock") { setPriority(60) }
+                    Button("For 2 hours", systemImage: "clock") { setPriority(120) }
+                    Button("For 4 hours", systemImage: "clock") { setPriority(240) }
+                } label: { Label("Make priority", systemImage: "bolt.fill") }
+            }
+        }
         let places = store.places.filter { !$0.isAuto }
         // An incognito task stays in its box on the server: no other place to pick.
         if places.count > 1 && t.incognito != true {
@@ -943,6 +1061,19 @@ struct TaskDetailView: View {
                     }
                 }
             } header: { Text("Runs on") }
+        }
+    }
+
+    /// Priority on (`minutes`: 0 = until turned off) or off (nil). The list pins it at once (Optimistic.swift).
+    private func setPriority(_ minutes: Int?) {
+        let id = taskId
+        let st = store
+        var body: [String: Any] = ["on": minutes != nil]
+        if let minutes, minutes > 0 { body["minutes"] = minutes }
+        Task {
+            if await st.run(id, "priority", body: body) {
+                st.show(minutes == nil ? "Priority off" : "Priority on", undo: nil, reopen: nil, icon: minutes == nil ? "bolt.slash" : "bolt.fill")
+            }
         }
     }
 
@@ -1153,7 +1284,9 @@ struct TaskDetailView: View {
         guard let file = dictation.finishRecording() else { return }
         let typed = dictation.prefix.trimmingCharacters(in: .whitespacesAndNewlines)
         let sentFiles = files.ready.map(\.id)
-        let text = files.compose(typed)
+        // The quote goes first (Quotes.with), the files' list after the text.
+        let text = files.compose(Quotes.with(typed, quote?.quote))
+        quote = nil
         for f in sentFiles { files.remove(f) }
         dictation.prefix = ""
         draft = ""
@@ -1187,7 +1320,9 @@ struct TaskDetailView: View {
     private func send(_ text: String, askId: String?, attach: Bool = false, note: String? = nil) -> Bool {
         let typed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let sentFiles = attach || note != nil ? files.ready.map(\.id) : []
-        let composed = attach ? files.compose(typed) : typed
+        // The box's quote goes first (Quotes.with), then the text, then the files' list. A quote alone sends nothing.
+        let sentQuote = attach && (!typed.isEmpty || !sentFiles.isEmpty) ? quote : nil
+        let composed = attach ? files.compose(Quotes.with(typed, sentQuote?.quote)) : typed
         // The chat shows what the agent reads: the option, then the note (server asks.ts withNote).
         let t = note.map { composed + "\n\n" + $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? composed
         guard !t.isEmpty, let api = store.api else { return false }
@@ -1206,6 +1341,7 @@ struct TaskDetailView: View {
         outbox.append(Outgoing(event: local, before: replyCount))
         repliedCards.formUnion(answers)
         if fromBox { draft = "" }
+        if sentQuote != nil { quote = nil }
         error = nil
         // The network runs behind the screen: the reply is already in the chat, and a decision moves on at once.
         let st = store, id = taskId, reply = note == nil ? t : typed
@@ -1225,6 +1361,8 @@ struct TaskDetailView: View {
                 // Not sent: the text goes back into the box, in front of what was typed since (also when this
                 // screen is gone: the saved draft gets it).
                 if fromBox { Drafts.restore(id, boxText); draft = draft.isEmpty ? boxText : draft.contains(boxText) ? draft : boxText + "\n\n" + draft }
+                // Its quote comes back above the box too, unless another one is there by now.
+                if let sentQuote, quote == nil { quote = sentQuote; QuoteDrafts.set(id, sentQuote) }
                 self.error = error.localizedDescription
                 if st.task(id) != nil, moved { st.notice = "Not sent: \(error.localizedDescription)" }
             }
@@ -1380,6 +1518,10 @@ struct EventView: View {
     var notSent: String? = nil
     var retry: (() -> Void)? = nil
     var discard: (() -> Void)? = nil
+    /// Reply to this message (its long-press menu): nil when it cannot be quoted.
+    var reply: (() -> Void)? = nil
+    /// A tap on the quote a reply carries: the chat shows the quoted message.
+    var showQuote: ((Quote) -> Void)? = nil
 
     var body: some View {
         switch event.kind {
@@ -1391,19 +1533,34 @@ struct EventView: View {
                     if event.by == "orchestrator" { Text("Orchestrator").font(.caption2).foregroundStyle(Palette.inkFaint) }
                     if event.by == "coordinator" { Label("from Coordinator", systemImage: "safari").font(.caption2.weight(.semibold)).foregroundStyle(Palette.info) }
                     if let author { Text(author).font(.caption2.weight(.semibold)).foregroundStyle(Palette.inkMuted) }
-                    let msg = Attachments.split(event.text ?? "")
-                    let media = Media.unique(msg.files.filter(Media.isMedia) + Media.inText(msg.body))
+                    let whole = Attachments.split(event.text ?? "")
+                    // A reply to an earlier message (Quote.swift): the quote shows as a block above the text.
+                    let split = Quotes.split(whole.body)
+                    // Elements picked in the preview (Previews.swift): a short list under the text, never the block the agent reads.
+                    let picked = PickedBlock.split(split.body)
+                    let msg = (body: picked.body, files: whole.files, refs: whole.refs)
+                    let shown = split.quote == nil ? msg.body : msg.body.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let media = Media.unique(msg.files.filter(Media.isMedia) + Media.inText(shown))
                     if let v = event.voice {
-                        VoiceBubble(voice: v, text: msg.body, fill: userFill)
-                    } else if !msg.body.isEmpty {
-                        Group {
-                            if msg.refs.isEmpty { Text(Markdown.inline(msg.body)) } else { RefText(text: msg.body, refs: msg.refs, paths: media) }
+                        if let q = split.quote { quoteBlock(q) }
+                        VoiceBubble(voice: v, text: shown, fill: userFill)
+                    } else if !shown.isEmpty || split.quote != nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let q = split.quote { quoteBlock(q) }
+                            if !shown.isEmpty {
+                                Group {
+                                    if msg.refs.isEmpty { Text(Markdown.inline(shown)) } else { RefText(text: shown, refs: msg.refs, paths: media) }
+                                }
+                                .selectableUnless(reply != nil)
+                            }
                         }
-                        .textSelection(.enabled)
                             .padding(.horizontal, 14).padding(.vertical, 9)
                             .foregroundStyle(userInk)
                             .background(userFill, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .replyMenu(reply, copy: shown)
                     }
+                    if !picked.picks.isEmpty { PickedList(picks: picked.picks) }
                     MediaList(paths: media)
                     ForEach(msg.files.filter { !Media.isMedia($0) }, id: \.self) { f in
                         Label((f as NSString).lastPathComponent, systemImage: "doc").font(.caption).foregroundStyle(Palette.inkMuted)
@@ -1416,7 +1573,12 @@ struct EventView: View {
             }
         case "assistant":
             VStack(alignment: .leading, spacing: 10) {
+                // With a Reply menu the long press opens it (Reply, Copy) instead of the text's own selection.
                 Markdown(text: event.text ?? "").font(.callout)
+                    .environment(\.textSelectable, reply == nil)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .replyMenu(reply, copy: event.text ?? "")
                 MediaList(paths: Media.inText(event.text ?? ""))
             }
         case "ask":
@@ -1443,6 +1605,10 @@ struct EventView: View {
         default:
             Text(event.text ?? "").font(.caption).foregroundStyle(Palette.inkFaint)
         }
+    }
+
+    private func quoteBlock(_ q: Quote) -> some View {
+        QuoteBlock(quote: q, onTap: showQuote.map { f in { f(q) } })
     }
 
     private var userFill: Color { event.by == "orchestrator" ? Palette.surfaceHover : Palette.bubble }
@@ -1952,6 +2118,30 @@ struct MediaView: View {
         } else {
             failed = true
         }
+    }
+}
+
+/// A message's long-press menu: Reply (quote it above the reply box) and Copy. Without Reply the view stays as it is.
+private struct ReplyMenu: ViewModifier {
+    let reply: (() -> Void)?
+    let copy: String
+    @ViewBuilder func body(content: Content) -> some View {
+        if let reply {
+            content.contextMenu {
+                Button("Reply", systemImage: "arrowshape.turn.up.left", action: reply)
+                Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = copy }
+            }
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func replyMenu(_ reply: (() -> Void)?, copy: String) -> some View { modifier(ReplyMenu(reply: reply, copy: copy)) }
+    /// Text the person can select, unless the message has a long-press menu of its own (it has Copy then).
+    @ViewBuilder func selectableUnless(_ menu: Bool) -> some View {
+        if menu { self } else { textSelection(.enabled) }
     }
 }
 

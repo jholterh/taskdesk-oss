@@ -32,6 +32,8 @@
 #   WITH_AUTO_REBOOT=1  scripts/server/auto-reboot.sh: reboots for updates in a quiet window, never while agents work
 #   WITH_BACKUP=1       scripts/server/backup.sh: daily restic backup to a bucket (configured in /etc/taskdesk/backup.env)
 #   WITH_DICTATION=1    whisper.cpp for the iPhone app's dictation (below)
+# Always on (CPU_PRIORITY=0 skips it): scripts/server/cpu.sh, CPU and disk weights so the app stays quick while agents
+# build and test.
 # Browser exits (VPN or proxy for the server browser only) are added one by one: scripts/server/browser-exit.sh.
 set -euo pipefail
 
@@ -462,6 +464,12 @@ if [ "${WITH_LIMITS:-0}" = 1 ]; then
   [ "${PIPESTATUS[0]}" = 0 ] || warn "scripts/server/limits.sh failed (see above)"
 fi
 
+if [ "${CPU_PRIORITY:-1}" != 0 ]; then
+  step "CPU priority"
+  "$APP/scripts/server/cpu.sh" 2>&1 | sed 's/^/  /'
+  [ "${PIPESTATUS[0]}" = 0 ] || warn "scripts/server/cpu.sh failed (see above)"
+fi
+
 step "Service"
 install -m 0644 "$APP/deploy/taskdesk.service" "$UNIT"
 # The unix sockets (TASKDESK_SOCKET for tailscale serve, TASKDESK_ADMIN_SOCKET for scripts). Set once; a value already
@@ -481,6 +489,8 @@ if [ "$MP" = 1 ] || { [ -z "$MP" ] && [ -f "$DROPIN" ]; }; then
   # The wrapper, its sudoers rule and the Keychain look-alike (only for several people).
   install -d -m 0755 /usr/local/libexec
   install -m 0755 -o root -g root "$APP/deploy/taskdesk-as" /usr/local/libexec/taskdesk-as
+  # The relay that keeps a session alive while the service restarts (a deploy); the wrapper runs it as the person.
+  install -m 0755 -o root -g root "$APP/deploy/taskdesk-relay.mjs" /usr/local/libexec/taskdesk-relay.mjs
   install -m 0755 -o root -g root "$APP/deploy/security-shim" /usr/local/bin/security
   visudo -cqf "$APP/deploy/sudoers-taskdesk-as" || fail "deploy/sudoers-taskdesk-as does not pass visudo"
   install -m 0440 -o root -g root "$APP/deploy/sudoers-taskdesk-as" /etc/sudoers.d/taskdesk-as

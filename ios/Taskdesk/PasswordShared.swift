@@ -150,13 +150,13 @@ enum PwShared {
     }
 
     static func save(_ page: PwPage, keyBlob: Data?) {
-        // Only what AutoFill fills: live logins with a password.
+        // Only what AutoFill fills: live logins with a password or a one-time code, and passkeys.
         var slim = page
         slim.vaults = page.vaults.map { v in
             var v = v
-            v.items = v.items.filter { !$0.archived && $0.kind == "login" && $0.fields["password"] != nil }.map { i in
+            v.items = v.items.filter { !$0.archived && (($0.kind == "login" && ($0.fields["password"] != nil || $0.fields["otp"] != nil)) || ($0.kind == "passkey" && $0.fields["passkey"] != nil)) }.map { i in
                 var i = i
-                i.fields = i.fields.filter { $0.key == "username" || $0.key == "password" }
+                i.fields = i.fields.filter { ["username", "password", "otp", "passkey"].contains($0.key) }
                 return i
             }
             return v
@@ -165,21 +165,105 @@ enum PwShared {
         if let keyBlob { put("key", keyBlob) }
     }
 
+    /// The username of each login ("vault/item" → username), so the AutoFill list can tell accounts of one site apart
+    /// before Face ID. The same usernames iOS already gets for the bar above the keyboard (`publish`); no secret.
+    static func users() -> [String: String] {
+        get("users").flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+    }
+    static func setUsers(_ all: [String: String]) {
+        if let d = try? JSONEncoder().encode(all) { put("users", d) }
+    }
+
     static func page() -> PwPage? { get("page").flatMap { try? JSONDecoder().decode(PwPage.self, from: $0) } }
     static func keyBlob() -> Data? { get("key") }
 
     static func clear() {
-        for a in ["page", "key"] { if let q = query(a) { SecItemDelete(q as CFDictionary) } }
+        for a in ["page", "key", "pending", "server", "users"] { if let q = query(a) { SecItemDelete(q as CFDictionary) } }
         ASCredentialIdentityStore.shared.removeAllCredentialIdentities { _, _ in }
     }
 
-    /// The logins iOS offers above the keyboard (the usernames come from the opened vaults; nothing secret).
-    static func publish(_ entries: [(host: String, user: String, record: String)]) {
+    // Saving logins from other apps (the extension's save, docs/passwords.md "Saving from other apps").
+
+    /// Saves waiting for the server: bodies of POST /api/vault/passwords/item, every secret field already sealed to
+    /// its vault's key (PwSave.body), so nothing here is in the clear. The app sends them when it opens; the extension
+    /// sends at once when it can reach the server itself.
+    static func pending() -> [[String: Any]] {
+        get("pending").flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
+    }
+
+    static func setPending(_ all: [[String: Any]]) {
+        if all.isEmpty { if let q = query("pending") { SecItemDelete(q as CFDictionary) }; return }
+        if let d = try? JSONSerialization.data(withJSONObject: all) { put("pending", d) }
+    }
+
+    /// Where the extension sends a save itself: a server reached straight over Tailscale (the app's own pairing). A
+    /// server on the Taskdesk network goes only through the app's node, so its saves wait for the app.
+    struct Server: Codable { var base: String; var token: String }
+    static func setServer(_ s: Server?) {
+        guard let s, let d = try? JSONEncoder().encode(s) else { if let q = query("server") { SecItemDelete(q as CFDictionary) }; return }
+        put("server", d)
+    }
+    static func server() -> Server? { get("server").flatMap { try? JSONDecoder().decode(Server.self, from: $0) } }
+
+    /// Sends the waiting saves in order. `send` throws `PwSave.Offline` when the server cannot be reached: the rest
+    /// waits. Any other refusal drops that save (it would be refused again). Returns how many went.
+    @discardableResult
+    static func flush(_ send: ([String: Any]) async throws -> Void) async -> Int {
+        var left = pending()
+        var sent = 0
+        while let b = left.first {
+            do { try await send(b); sent += 1 } catch is PwSave.Offline { break } catch {}
+            left.removeFirst()
+            setPending(left)
+        }
+        return sent
+    }
+
+    /// A new login (or passkey) fills at once, before the server answers: into the vaults as last seen, and to iOS's list.
+    static func addLocally(_ body: [String: Any], user: String, passkey: PwPasskey? = nil) {
+        guard var page = page(), let slug = body["vault"] as? String, let id = body["id"] as? String,
+              let vi = page.vaults.firstIndex(where: { $0.slug == slug }),
+              let raw = body["fields"] as? [String: [String: Any]] else { return }
+        var fields: [String: PwSealed] = [:]
+        for (k, m) in raw {
+            guard let v = m["v"] as? Int, let epk = m["epk"] as? String, let box = m["box"] as? String, let kid = m["kid"] as? String else { continue }
+            fields[k] = PwSealed(v: v, epk: epk, box: box, kid: kid)
+        }
+        let urls = body["urls"] as? [String] ?? []
+        let hosts = urls.map(hostOf).filter { !$0.isEmpty }
+        if let ii = page.vaults[vi].items.firstIndex(where: { $0.id == id }) {
+            page.vaults[vi].items[ii].fields.merge(fields) { $1 }
+            if !urls.isEmpty { page.vaults[vi].items[ii].urls = urls; page.vaults[vi].items[ii].hosts = hosts }
+        } else {
+            page.vaults[vi].items.append(PwItem(id: id, kind: body["kind"] as? String ?? "login", title: body["title"] as? String ?? hosts.first ?? "Login", urls: urls, hosts: hosts, folder: nil, last4: nil, exp: nil, updatedAt: Date().timeIntervalSince1970 * 1000, archived: false, versions: 0, fields: fields))
+        }
+        if let d = try? JSONEncoder().encode(page) { put("page", d) }
+        if !user.isEmpty { var u = users(); u["\(slug)/\(id)"] = user; setUsers(u) }
+        let ids: [ASCredentialIdentity] = passkey.map { [ASPasskeyCredentialIdentity(relyingPartyIdentifier: $0.rpId, userName: user, credentialID: $0.credentialIdData, userHandle: $0.userHandleData, recordIdentifier: "\(slug)/\(id)")] }
+            ?? hosts.map { ASPasswordCredentialIdentity(serviceIdentifier: ASCredentialServiceIdentifier(identifier: $0, type: .domain), user: user, recordIdentifier: "\(slug)/\(id)") }
+        ASCredentialIdentityStore.shared.getState { state in
+            guard state.isEnabled, !ids.isEmpty else { return }
+            ASCredentialIdentityStore.shared.saveCredentialIdentities(ids) { _, _ in }
+        }
+    }
+
+    /// What iOS offers above the keyboard (the usernames come from the opened vaults; nothing secret): a password
+    /// entry per login with a password, from iOS 18 a verification-code entry per login with a one-time code, and a
+    /// passkey entry per passkey (`passkey`: its rpId, credential id and user handle, from the opened vault).
+    struct Entry { var host: String; var user: String; var record: String; var title: String; var password: Bool; var code: Bool; var passkey: PwPasskey? = nil }
+    static func publish(_ entries: [Entry]) {
+        var u = users()
+        for e in entries where !e.user.isEmpty { u[e.record] = e.user }
+        setUsers(u)
         let store = ASCredentialIdentityStore.shared
         store.getState { state in
             guard state.isEnabled else { return }
-            let ids = entries.map { ASPasswordCredentialIdentity(serviceIdentifier: ASCredentialServiceIdentifier(identifier: $0.host, type: .domain), user: $0.user, recordIdentifier: $0.record) }
-            store.replaceCredentialIdentities(with: ids) { _, _ in }
+            var ids: [ASCredentialIdentity] = entries.compactMap { e in e.passkey.map { ASPasskeyCredentialIdentity(relyingPartyIdentifier: $0.rpId, userName: e.user, credentialID: $0.credentialIdData, userHandle: $0.userHandleData, recordIdentifier: e.record) } }
+            ids += entries.filter(\.password).map { ASPasswordCredentialIdentity(serviceIdentifier: ASCredentialServiceIdentifier(identifier: $0.host, type: .domain), user: $0.user, recordIdentifier: $0.record) }
+            if #available(iOS 18.0, *) {
+                ids += entries.filter(\.code).map { ASOneTimeCodeCredentialIdentity(serviceIdentifier: ASCredentialServiceIdentifier(identifier: $0.host, type: .domain), label: $0.user.isEmpty ? $0.title : "\($0.title) (\($0.user))", recordIdentifier: $0.record) }
+            }
+            Task { try? await store.replaceCredentialIdentities(ids) }
         }
     }
 
@@ -194,5 +278,167 @@ enum PwShared {
         let t = s.trimmingCharacters(in: .whitespaces).lowercased()
         if let u = URL(string: t.contains("://") ? t : "https://\(t)"), let h = u.host { return h.hasPrefix("www.") ? String(h.dropFirst(4)) : h }
         return t
+    }
+}
+
+/// A login saved from Safari or another app (the AutoFill extension's save, iOS 26.2+; docs/passwords.md "Saving from
+/// other apps"): the vault offered first, whether it changes a login already there, and the request body with every
+/// secret field sealed here to the vault's public key (pwstore.ts putSealedItem). Tested in PasswordVaultTests.
+enum PwSave {
+    /// The server could not be reached: the save waits in PwShared.pending.
+    struct Offline: Error {}
+
+    /// The address of the site iOS names (a domain or a URL) as the login keeps it.
+    static func url(for site: String) -> String? {
+        let h = PwShared.hostOf(site)
+        return h.isEmpty ? nil : "https://\(h)"
+    }
+
+    /// The vault that already holds a login for the site, else the first one.
+    static func suggested(_ page: PwPage, site: String) -> PwVault? {
+        page.vaults.first { v in v.items.contains { PwShared.fits($0.hosts, site) } } ?? page.vaults.first
+    }
+
+    /// The login this save changes: the vault's login for the site with the same username (`userOf` opens it; nil
+    /// when the vault did not open on this phone).
+    static func existing(_ v: PwVault, site: String, user: String, userOf: (PwItem) -> String?) -> PwItem? {
+        let want = user.trimmingCharacters(in: .whitespaces).lowercased()
+        return v.items.first { it in it.kind == "login" && !it.archived && PwShared.fits(it.hosts, site) && (userOf(it) ?? "").trimmingCharacters(in: .whitespaces).lowercased() == want }
+    }
+
+    /// The body: a new login with its own id, title, address, username and password; or, for `existing`, only the new
+    /// password (and the address when it is new to the item).
+    static func body(person: String, vault v: PwVault, title: String, url: String?, user: String, password: String, existing: PwItem? = nil, id: String? = nil) throws -> [String: Any] {
+        guard !password.isEmpty else { throw PwCrypto.Failure.badToken }
+        let id = existing?.id ?? id ?? PwCrypto.newId()
+        func seal(_ f: String, _ val: String) throws -> [String: Any] {
+            let s = try PwCrypto.seal(val, vault: v, person: person, item: id, field: f)
+            return ["v": s.v, "epk": s.epk, "box": s.box, "kid": s.kid]
+        }
+        if let existing {
+            var b: [String: Any] = ["vault": v.slug, "id": id, "fields": ["password": try seal("password", password)]]
+            if let url, !existing.urls.contains(where: { $0.caseInsensitiveCompare(url) == .orderedSame }) { b["urls"] = existing.urls + [url] }
+            return b
+        }
+        var fields: [String: Any] = ["password": try seal("password", password)]
+        let u = user.trimmingCharacters(in: .whitespaces)
+        if !u.isEmpty { fields["username"] = try seal("username", u) }
+        let t = title.trimmingCharacters(in: .whitespaces)
+        return ["vault": v.slug, "id": id, "kind": "login", "title": t.isEmpty ? (url.map(PwShared.hostOf) ?? u) : t, "urls": url.map { [$0] } ?? [], "fields": fields]
+    }
+
+    /// Sends one save straight to the server (the extension, a Tailscale pairing). Throws Offline when unreachable.
+    static func sendDirect(_ body: [String: Any], to server: PwShared.Server) async throws {
+        guard let url = URL(string: "/api/vault/passwords/item", relativeTo: URL(string: server.base)) else { throw Offline() }
+        var r = URLRequest(url: url, timeoutInterval: 8)
+        r.httpMethod = "POST"
+        r.setValue("Bearer \(server.token)", forHTTPHeaderField: "Authorization")
+        r.setValue("application/json", forHTTPHeaderField: "content-type")
+        r.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let resp: URLResponse
+        do { (_, resp) = try await URLSession.shared.data(for: r) } catch { throw Offline() }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200 ..< 300).contains(code) else { throw NSError(domain: "Taskdesk", code: code) }
+    }
+}
+
+/// One-time codes (RFC 6238) from a login's `otp` field: a bare base32 secret or an otpauth://totp/… link, the same
+/// rules as the server (onepass.ts parseTotp/totpCode) and Android (Totp in vault/Passwords.kt). Tested in
+/// PasswordVaultTests with the RFC's own vectors.
+enum PwTotp {
+    struct Spec: Equatable { var secret: Data; var digits = 6; var period = 30; var algorithm = "sha1" }
+    enum Failure: LocalizedError {
+        case bad(String)
+        var errorDescription: String? { if case let .bad(s) = self { return s }; return nil }
+    }
+
+    static func base32(_ s: String) throws -> Data {
+        let abc = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+        var out = Data()
+        var buf = 0, bits = 0
+        for c in s.uppercased() where c != " " && c != "=" && c != "-" {
+            guard let v = abc.firstIndex(of: c) else { throw Failure.bad("Not a one-time-code secret.") }
+            buf = (buf << 5 | v) & 0xFFFF
+            bits += 5
+            if bits >= 8 { out.append(UInt8((buf >> (bits - 8)) & 0xFF)); bits -= 8 }
+        }
+        return out
+    }
+
+    static func spec(_ stored: String) throws -> Spec {
+        let s = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard s.lowercased().hasPrefix("otpauth://") else {
+            let k = try base32(s)
+            guard k.count >= 10 else { throw Failure.bad("This one-time-code secret is too short.") }
+            return Spec(secret: k)
+        }
+        guard let link = PwOtpLink(s) else { throw Failure.bad("Only time-based one-time codes (TOTP) are supported.") }
+        return link.spec
+    }
+
+    static func code(_ stored: String, at now: Date = Date()) throws -> String { try code(spec(stored), at: now) }
+
+    static func code(_ sp: Spec, at now: Date = Date()) -> String {
+        var counter = UInt64(now.timeIntervalSince1970 / Double(sp.period)).bigEndian
+        let msg = Data(bytes: &counter, count: 8)
+        let key = SymmetricKey(data: sp.secret)
+        let h: [UInt8]
+        switch sp.algorithm {
+        case "sha256": h = Array(HMAC<SHA256>.authenticationCode(for: msg, using: key))
+        case "sha512": h = Array(HMAC<SHA512>.authenticationCode(for: msg, using: key))
+        default: h = Array(HMAC<Insecure.SHA1>.authenticationCode(for: msg, using: key))
+        }
+        let o = Int(h[h.count - 1] & 0x0F)
+        let n = (UInt32(h[o] & 0x7F) << 24) | (UInt32(h[o + 1]) << 16) | (UInt32(h[o + 2]) << 8) | UInt32(h[o + 3])
+        var mod: UInt64 = 1
+        for _ in 0 ..< sp.digits { mod *= 10 }
+        let v = String(UInt64(n) % mod)
+        return String(repeating: "0", count: max(0, sp.digits - v.count)) + v
+    }
+
+    static func secondsLeft(_ stored: String, at now: Date = Date()) -> Int {
+        let p = (try? spec(stored).period) ?? 30
+        return p - Int(now.timeIntervalSince1970) % p
+    }
+}
+
+/// An otpauth://totp/<issuer>:<account>?secret=…&issuer=… link, as a site's QR code or a "set up verification codes"
+/// link from iOS hands it over. What the app shows before it adds the code to a login.
+struct PwOtpLink: Equatable {
+    var uri: String
+    var issuer: String
+    var account: String
+    var spec: PwTotp.Spec
+
+    init?(_ s: String) {
+        guard let c = URLComponents(string: s.trimmingCharacters(in: .whitespacesAndNewlines)), c.scheme?.lowercased() == "otpauth", c.host?.lowercased() == "totp" else { return nil }
+        let q = Dictionary((c.queryItems ?? []).map { ($0.name.lowercased(), $0.value ?? "") }, uniquingKeysWith: { a, _ in a })
+        guard let secret = q["secret"], let key = try? PwTotp.base32(secret), key.count >= 10 else { return nil }
+        let digits = Int(q["digits"] ?? "") ?? 6, period = Int(q["period"] ?? "") ?? 30
+        guard (6 ... 10).contains(digits), (10 ... 300).contains(period) else { return nil }
+        let alg = (q["algorithm"] ?? "SHA1").lowercased()
+        spec = PwTotp.Spec(secret: key, digits: digits, period: period, algorithm: alg == "sha256" || alg == "sha512" ? alg : "sha1")
+        let label = String(c.path.drop { $0 == "/" })
+        let parts = label.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+        account = parts.count == 2 ? parts[1] : label
+        issuer = q["issuer"].flatMap { $0.isEmpty ? nil : $0 } ?? (parts.count == 2 ? parts[0] : "")
+        uri = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The logins this code likely belongs to: the issuer in the title or a host, then the account as the username.
+    func ranks(_ items: [(vault: PwVault, item: PwItem, user: String?)]) -> [(vault: PwVault, item: PwItem, user: String?)] {
+        let iss = issuer.lowercased().filter { !$0.isWhitespace }
+        let acc = account.lowercased()
+        func score(_ r: (vault: PwVault, item: PwItem, user: String?)) -> Int {
+            var s = 0
+            if !iss.isEmpty {
+                let t = r.item.title.lowercased().filter { !$0.isWhitespace }
+                if t.contains(iss) || (!t.isEmpty && iss.contains(t)) { s += 2 }
+                if r.item.hosts.contains(where: { $0.lowercased().replacingOccurrences(of: ".", with: "").contains(iss) || $0.lowercased().split(separator: ".").contains { iss == $0 } }) { s += 2 }
+            }
+            if !acc.isEmpty, let u = r.user?.lowercased(), u == acc { s += 3 }
+            return s
+        }
+        return items.map { ($0, score($0)) }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }.map(\.0)
     }
 }

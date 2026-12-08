@@ -21,10 +21,11 @@ import { WebSocket } from 'ws';
 import { relayPasskey } from './macbrowser.ts';
 import { loginsAskHere, loginsDismissHere, loginsKeyFile, loginsKeyForPairing } from './loginsmac.ts';
 import { dismissAsk, onAsk, onChange, onRead, doneFile, onRun, setConfig, startItems, syncNow, tokensFile, shareWithPhone, configDue } from './macitemlogins.ts';
-import { channelServer, refusePrivatePath } from './private.ts';
+import { channelServer, meshHeaders, refusePrivatePath } from './private.ts';
 import { ACTIONS, actionArgv, checkAction } from './macactions.ts';
 import { availableMb } from './places.ts';
 import { setChannelBusy } from './awake.ts';
+import { isToolSpawn, Leases } from './awakelease.ts';
 import { lastSystem } from './system.ts';
 import { addGrant, allowed, askHere, dismissHere, forgetPhoneHere, guardFile, guardInfo, hasHelper, pair, pairBegin, revokeGrant, setGuardHere, unpair } from './macguardmac.ts';
 
@@ -65,6 +66,34 @@ const AGENT = randomUUID();
 /** Sends on the channel that is open now (a command outlives the connection it came on). */
 const sendNow = (m: unknown) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(m));
 
+/** Questions to the server (askServer) waiting for its `answer`. */
+const waiting = new Map<string, (m: Record<string, unknown>) => void>();
+
+/** Asks the server over the channel (a `t` of its own) and waits for its answer; null without a connection or after `ms`. */
+export function askServer(m: { t: string } & Record<string, unknown>, ms = 8_000): Promise<Record<string, unknown> | null> {
+  if (status.state !== 'connected') return Promise.resolve(null);
+  const id = randomUUID();
+  return new Promise((resolve) => {
+    const done = (r: Record<string, unknown> | null) => {
+      clearTimeout(timer);
+      waiting.delete(id);
+      resolve(r);
+    };
+    const timer = setTimeout(() => done(null), ms);
+    timer.unref();
+    waiting.set(id, done);
+    if (ws?.readyState !== WebSocket.OPEN) return done(null);
+    sendNow({ ...m, id });
+  });
+}
+
+/** Tells the server something on the channel, without an answer; false without a connection. */
+export function tellServer(m: { t: string } & Record<string, unknown>): boolean {
+  if (status.state !== 'connected' || ws?.readyState !== WebSocket.OPEN) return false;
+  sendNow(m);
+  return true;
+}
+
 /**
  * The server's commands: running, or done with the result kept until the server acknowledges it. A reconnect does
  * not stop them: the result goes out on the new connection (caps "resume"). Kept results expire after KEEP_MS.
@@ -82,8 +111,9 @@ function onJob(m: { t?: string; id?: string; resume?: unknown } & Record<string,
     if (known.state === 'done') sendNow({ t: 'result', id, ...known.result });
     return;
   }
-  // Mac guard: nothing runs without the iPhone's grant once one is paired (passkeys ask for Touch ID themselves).
-  const ok = m.t === 'passkey' ? { ok: true as const } : allowed(m);
+  // Mac guard: nothing runs without the iPhone's grant once one is paired (passkeys ask for Touch ID themselves;
+  // chrome-install writes only this Mac's own copy of the extension plus the bridge URL and token, installChromeExtension).
+  const ok = m.t === 'passkey' || m.t === 'chrome-install' ? { ok: true as const } : allowed(m);
   if (!ok.ok) {
     const r: RunResult = { exitCode: null, output: '', ms: 0, error: ok.error };
     jobs.set(id, { state: 'done', result: r, at: Date.now() });
@@ -180,7 +210,8 @@ export function stopMacAgent() {
 
 function connect(server: string) {
   status.state = 'connecting';
-  const sock = new WebSocket(channelUrl(server), { headers: { 'x-taskdesk': '1' }, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024 });
+  // A server on the Taskdesk network: through the Mac app's proxy, with its secret (private.ts meshHeaders).
+  const sock = new WebSocket(channelUrl(server), { headers: { 'x-taskdesk': '1', ...meshHeaders(server) }, handshakeTimeout: 15_000, maxPayload: 4 * 1024 * 1024 });
   ws = sock;
   const send = (m: unknown) => sock.readyState === sock.OPEN && sock.send(JSON.stringify(m));
   let stats: NodeJS.Timeout | null = null;
@@ -225,7 +256,7 @@ function connect(server: string) {
       for (const [id, j] of jobs) if (j.state === 'done') send({ t: 'result', id, ...j.result });
       // Item vaults (macitemlogins.ts): the phone key from the server, then the sync.
       startItems(sendNow);
-    } else if ((m.t === 'run' || m.t === 'action' || m.t === 'passkey') && typeof m.id === 'string') onJob(m as Parameters<typeof onJob>[0]);
+    } else if ((m.t === 'run' || m.t === 'action' || m.t === 'passkey' || m.t === 'chrome-install') && typeof m.id === 'string') onJob(m as Parameters<typeof onJob>[0]);
     // Mac guard (macguardmac.ts): pairing with the iPhone (confirmed here), and the grants it signed.
     // Pairing (v2): first the phone's commitment, answered with this Mac's logins key (made now if there is none) and
     // a nonce; then the pairing itself, whose one code covers both keys (macguardmac.ts).
@@ -270,6 +301,7 @@ function connect(server: string) {
       const v = (m as Record<string, unknown>).vault;
       if (typeof v === 'string' && v.length <= 80) void syncNow(sendNow, v);
     }
+    else if (m.t === 'answer' && typeof m.id === 'string') waiting.get(m.id)?.(m as Record<string, unknown>);
     else if (m.t === 'ack' && typeof m.id === 'string') {
       if (jobs.get(m.id)?.state === 'done') jobs.delete(m.id);
       // Restart once every command ended and the server has all results (the restart would lose the others).
@@ -301,13 +333,79 @@ function connect(server: string) {
 
 export type RunResult = { exitCode: number | null; output: string; ms: number; error?: string };
 
+const CHROME_EXT_FILES = ['manifest.json', 'background.js', 'config.js'] as const;
+const CHROME_EXT_SRC = path.join(REPO, 'chrome-extension', 'extension');
+
+/** The two values the server may set in config.js: a wss URL ending in /chromebridge and a hex pairing token. Anything
+ *  else in the server's config.js is ignored: this computer writes config.js itself from these two values. */
+export function chromeConfigFrom(cfg: unknown): { server: string; token: string } {
+  const text = typeof cfg === 'string' ? cfg : '';
+  const server = /server:\s*"(wss:\/\/[A-Za-z0-9.:\-\[\]]+\/chromebridge|ws:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?\/chromebridge)"/.exec(text)?.[1];
+  if (!server) throw new Error('config.js must point to a /chromebridge endpoint');
+  const token = /token:\s*"([A-Za-z0-9_-]{32,128})"/.exec(text)?.[1];
+  if (!token) throw new Error('config.js has no valid pairing token');
+  return { server, token };
+}
+
+/** Installs the Taskdesk Chrome Bridge unpacked extension into `~/.taskdesk/chrome-extension` (0700 dir, 0600 config.js).
+ *  The extension's code (manifest.json, background.js) comes from this computer's own Taskdesk copy, never from the
+ *  server: the extension can drive every tab, so a server must not be able to change its code without the Mac guard.
+ *  From the server only the bridge URL and the token are taken (config.js is rebuilt here). When `openChrome` is true,
+ *  opens `chrome://extensions` in Chrome and reveals the folder in Finder so the person can load it in one step. */
+export function installChromeExtension(
+  files: unknown,
+  openChrome = false,
+  baseDir = path.join(os.homedir(), '.taskdesk', 'chrome-extension'),
+  srcDir = CHROME_EXT_SRC,
+): { dir: string; openedChrome: boolean; hasChrome: boolean } {
+  if (!files || typeof files !== 'object') throw new Error('missing extension files');
+  const map = files as Record<string, unknown>;
+  const keys = Object.keys(map);
+  if (keys.length !== CHROME_EXT_FILES.length || !CHROME_EXT_FILES.every((k) => typeof map[k] === 'string')) {
+    throw new Error('extension bundle must contain manifest.json, background.js and config.js');
+  }
+  const { server, token } = chromeConfigFrom(map['config.js']);
+  const own: Record<(typeof CHROME_EXT_FILES)[number], string> = {
+    'manifest.json': fs.readFileSync(path.join(srcDir, 'manifest.json'), 'utf8'),
+    'background.js': fs.readFileSync(path.join(srcDir, 'background.js'), 'utf8'),
+    'config.js': `export const CONFIG = {\n  server: ${JSON.stringify(server)},\n  token: ${JSON.stringify(token)},\n};\n`,
+  };
+  fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+  fs.chmodSync(baseDir, 0o700);
+  for (const k of CHROME_EXT_FILES) {
+    const mode = k === 'config.js' ? 0o600 : 0o644;
+    const target = path.join(baseDir, k);
+    fs.writeFileSync(target, own[k], { mode });
+    fs.chmodSync(target, mode);
+  }
+  const hasChrome = process.platform === 'darwin' && fs.existsSync('/Applications/Google Chrome.app');
+  let openedChrome = false;
+  if (openChrome && process.platform === 'darwin') {
+    if (hasChrome) {
+      try {
+        spawn('/usr/bin/open', ['-a', 'Google Chrome', 'chrome://extensions'], { detached: true, stdio: 'ignore' }).unref();
+        openedChrome = true;
+      } catch {}
+    }
+    try {
+      spawn('/usr/bin/open', ['-R', baseDir], { detached: true, stdio: 'ignore' }).unref();
+    } catch {}
+  }
+  return { dir: baseDir, openedChrome, hasChrome };
+}
+
 /** One job from the server. Exported for the tests. */
-export async function execute(m: { t?: string; command?: string; cwd?: string; name?: string; args?: unknown; timeoutMs?: number; origin?: unknown; op?: unknown; publicKey?: unknown }): Promise<RunResult> {
+export async function execute(m: { t?: string; command?: string; cwd?: string; name?: string; args?: unknown; timeoutMs?: number; origin?: unknown; op?: unknown; publicKey?: unknown; files?: unknown; openChrome?: unknown }): Promise<RunResult> {
   const started = Date.now();
   const timeoutMs = Math.min(Math.max(Number(m.timeoutMs) || 600_000, 1_000), 600_000);
   try {
     // A passkey request of the server browser: confirmed in the Taskdesk Chrome here (macbrowser.ts, passkey.ts).
     if (m.t === 'passkey') return { exitCode: 0, output: await relayPasskey(m, timeoutMs), ms: Date.now() - started };
+    // One-click Chrome bridge extension install/update (triggered by the person in Settings › Your computer).
+    if (m.t === 'chrome-install') {
+      const res = installChromeExtension(m.files, m.openChrome === true);
+      return { exitCode: 0, output: JSON.stringify(res), ms: Date.now() - started };
+    }
     if (m.t === 'run') {
       if (typeof m.command !== 'string' || !m.command.trim()) return { exitCode: null, output: '', ms: 0, error: 'empty command' };
       return await run(process.env.SHELL || '/bin/zsh', ['-lc', m.command], cwdOf(m.cwd), timeoutMs, started);
@@ -412,9 +510,26 @@ function machine() {
   };
 }
 
-/** Sessions and running commands keep the Mac awake (keep awake, ⇧W): a command must not stop when the lid closes. */
-const busyChanged = () =>
-  setChannelBusy([...procs.values()].filter((p) => (p as ChildProcess & { session?: boolean }).session).length + [...jobs.values()].filter((j) => j.state === 'running').length);
+/** Sessions and running commands keep the Mac awake (keep awake, ⇧W): a command must not stop when the lid closes.
+ *  Tool processes (Cua Driver, the Mac's Chrome tools) are shared and live on: they keep it awake only while used, by a
+ *  lease that every request and answer renews and that ends a minute after the last one or at exit (awakelease.ts). */
+type Proc = ChildProcess & { session?: boolean; tool?: boolean };
+const leases = new Leases();
+let leaseTimer: NodeJS.Timeout | null = null;
+const busyChanged = () => {
+  const now = Date.now();
+  setChannelBusy(
+    [...procs.values()].filter((p) => (p as Proc).session && !(p as Proc).tool).length + [...jobs.values()].filter((j) => j.state === 'running').length,
+    leases.active(now),
+  );
+  if (leaseTimer) clearTimeout(leaseTimer);
+  const next = leases.nextEnd(now);
+  leaseTimer = next === null ? null : setTimeout(busyChanged, next - now + 50);
+  leaseTimer?.unref();
+};
+const used = (id: string) => {
+  if (leases.touch(id, Date.now())) busyChanged();
+};
 
 function killGroup(p: ChildProcess, signal: NodeJS.Signals) {
   try {
@@ -436,7 +551,7 @@ function endProcs() {
 }
 
 /** spawn / stdin / stdin-end / kill from the server. Exported for the tests. */
-export function onProc(id: string, m: { t?: string; argv?: unknown; script?: unknown; cwd?: string; env?: unknown; d?: unknown; signal?: unknown; grant?: unknown }, send: (m: unknown) => void) {
+export function onProc(id: string, m: { t?: string; kind?: unknown; argv?: unknown; script?: unknown; cwd?: string; env?: unknown; d?: unknown; signal?: unknown; grant?: unknown }, send: (m: unknown) => void) {
   if (m.t === 'spawn') {
     if (procs.has(id)) return;
     const ok = allowed(m as Parameters<typeof allowed>[0]);
@@ -457,16 +572,23 @@ export function onProc(id: string, m: { t?: string; argv?: unknown; script?: unk
     } catch (e) {
       return send({ t: 'exit', id, code: null, error: (e as Error).message });
     }
-    (p as ChildProcess & { session?: boolean }).session = !script;
+    (p as Proc).session = !script;
+    (p as Proc).tool = !script && isToolSpawn(m);
+    if ((p as Proc).tool) leases.touch(id, Date.now());
+    p.stdin?.on('error', () => {}); // EPIPE when it exited first: never crash the service
     procs.set(id, p);
     busyChanged();
-    p.stdout!.on('data', (d: Buffer) => send({ t: 'out', id, d: d.toString('base64') }));
+    p.stdout!.on('data', (d: Buffer) => {
+      if ((p as Proc).tool) used(id);
+      send({ t: 'out', id, d: d.toString('base64') });
+    });
     p.stderr!.on('data', (d: Buffer) => send({ t: 'err', id, d: d.toString('base64') }));
     p.stdin!.on('error', () => {});
     let failed: string | null = null;
     p.on('error', (e) => (failed = e.message));
     p.on('close', (code, signal) => {
       procs.delete(id);
+      leases.drop(id);
       busyChanged();
       send({ t: 'exit', id, code, signal, ...(failed ? { error: failed } : {}) });
     });
@@ -474,7 +596,10 @@ export function onProc(id: string, m: { t?: string; argv?: unknown; script?: unk
   }
   const p = procs.get(id);
   if (!p) return;
-  if (m.t === 'stdin' && typeof m.d === 'string') p.stdin?.write(Buffer.from(m.d, 'base64'));
+  if (m.t === 'stdin' && typeof m.d === 'string') {
+    if ((p as Proc).tool) used(id);
+    p.stdin?.write(Buffer.from(m.d, 'base64'));
+  }
   else if (m.t === 'stdin-end') p.stdin?.end();
   else if (m.t === 'kill') killGroup(p, m.signal === 'SIGKILL' || m.signal === 'SIGINT' ? m.signal : 'SIGTERM');
 }

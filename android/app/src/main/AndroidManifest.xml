@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- The Taskdesk network starts its node again when the phone changes networks (MeshNode). -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Voice messages and dictation (asked on the first tap on the mic). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -44,6 +46,13 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="taskdesk" android:host="pair" />
             </intent-filter>
+            <!-- A join code of the Taskdesk network (Settings › Taskdesk network › Add a phone, docs/mesh.md). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="taskdesk" android:host="join" />
+            </intent-filter>
             <!-- The share sheet: text, links, photos and files from another app start a new task. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -54,6 +63,20 @@
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
+            </intent-filter>
+        </activity>
+
+        <!-- Verification codes: an otpauth:// link (a site's QR code, a tapped link) to keep in a vault (docs/passwords.md). -->
+        <activity
+            android:name=".autofill.AddCodeActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@style/Theme.Taskdesk">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="otpauth" android:host="totp" />
             </intent-filter>
         </activity>
 
@@ -105,6 +128,21 @@
         </service>
         <activity
             android:name=".autofill.FillActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:windowSoftInputMode="adjustResize" />
+        <!-- Saving a login from another app (autofill's save, Credential Manager's create): started only by the system's
+             PendingIntents (SaveActivity.autofill / .credential). -->
+        <activity
+            android:name=".autofill.SaveActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:windowSoftInputMode="adjustResize" />
+        <!-- Passkeys (docs/passwords.md "Passkeys"): a sign-in or a new passkey from Credential Manager's entries. -->
+        <activity
+            android:name=".autofill.PasskeyActivity"
             android:exported="false"
             android:excludeFromRecents="true"
             android:taskAffinity=""

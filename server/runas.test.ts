@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { ChildProcess } from 'node:child_process';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
-import { claudeSpawnerFor, runAs, runAsCommand, stopRunAs, unitForTask, withRefusal, wrapperRefusal } from './runas.ts';
+import { attachCommand, claudeSpawnerFor, freeUnit, runAs, runAsCommand, stopRunAs, unitForTask, withRefusal, wrapperHasEngineRelay, wrapperHasRelay, wrapperRefusal } from './runas.ts';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'td-runas-'));
 const log = path.join(dir, 'log');
@@ -217,4 +217,48 @@ test('wrapperRefusal / withRefusal: only the line of the wrapper, only for exit 
   assert.equal(withRefusal('Claude Code process exited with code 1', 'x'), 'Claude Code process exited with code 1');
   assert.equal(withRefusal('Claude Code process exited with code 2', null), 'Claude Code process exited with code 2');
   assert.match(withRefusal('Claude Code process exited with code 2.', 'person not allowed: td-bob'), /refused to start it \(person not allowed: td-bob\)\.$/);
+});
+
+test('freeUnit: waits for the session before; one that keeps running is stopped, so the name is free for the next', async () => {
+  const keep = setInterval(() => {}, 1000); // freeUnit's timers are unref'd: keep the test's event loop alive
+  let stops = 0;
+  const stop = async () => void stops++;
+  assert.equal(await freeUnit(undefined, stop, 20), false, 'no session before: nothing to wait for');
+  assert.equal(await freeUnit(Promise.resolve(), stop, 20), false, 'ended in time: no stop');
+  assert.equal(stops, 0);
+  // Claude Code keeps its session alive after its run ended (a background shell): the stop ends it.
+  let end!: () => void;
+  const before = new Promise<void>((r) => (end = r));
+  const stopping = async () => {
+    stops++;
+    end();
+  };
+  assert.equal(await freeUnit(before, stopping, 20), true);
+  assert.equal(stops, 1);
+  // A stop that fails does not hang the next turn.
+  assert.equal(await freeUnit(new Promise<void>(() => {}), () => Promise.reject(new Error('no')), 20), true);
+  clearInterval(keep);
+});
+
+test('relay: --relay for the modes claude, codex and agy, right before argv; attach takes a unit and an offset; the wrapper check', () => {
+  const cmd = runAsCommand(person, 'claude', ['-p'], { cwd: '/home/td-alice', unit: 'td-task-r1', secrets: { CLAUDE_CODE_OAUTH_TOKEN: 'tok' }, relay: true });
+  assert.deepEqual(cmd.args.slice(-4), ['1', '--relay', '--', '-p']);
+  assert.ok(!cmd.args.includes('tok'));
+  assert.throws(() => runAsCommand(person, 'pty', [], { cwd: '/home/td-alice', relay: true }), /no relay for mode pty/);
+  assert.deepEqual(runAsCommand(person, 'codex', ['exec'], { cwd: '/home/td-alice', unit: 'td-task-r1', relay: true }).args.slice(-3), ['--relay', '--', 'exec']);
+  assert.deepEqual(runAsCommand(person, 'agy', ['acp'], { cwd: '/home/td-alice', unit: 'td-task-r1', relay: true }).args.slice(-3), ['--relay', '--', 'acp']);
+  assert.deepEqual(attachCommand('td-task-r1', 1234).args.slice(-3), ['attach', 'td-task-r1', '1234']);
+  assert.throws(() => attachCommand('../x', 0), /bad unit/);
+  assert.throws(() => attachCommand('td-task-r1', -1), /bad offset/);
+  assert.throws(() => attachCommand('td-task-r1', 1.5), /bad offset/);
+  const w = path.join(dir, 'wrapper-relay');
+  const r = path.join(dir, 'relay.mjs');
+  fs.writeFileSync(w, 'case "$1" in\n    --relay)\n');
+  assert.equal(wrapperHasRelay(w, r), false, 'no relay file');
+  fs.writeFileSync(r, '');
+  assert.equal(wrapperHasRelay(w, r), true);
+  assert.equal(wrapperHasRelay(path.join(dir, 'taskdesk-as'), r), false, 'an older wrapper');
+  assert.equal(wrapperHasEngineRelay(w, r), false, 'a wrapper with --relay only for claude');
+  // The real wrapper of this checkout has it for Codex and agy.
+  assert.equal(wrapperHasEngineRelay(path.join(import.meta.dirname, '..', 'deploy', 'taskdesk-as'), r), true);
 });

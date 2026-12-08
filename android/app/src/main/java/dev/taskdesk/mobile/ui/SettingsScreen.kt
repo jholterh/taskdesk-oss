@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -56,6 +58,10 @@ class SettingsActions(
     val computer: (() -> Unit)? = null,
     /** Settings › Usage of the web: what the work cost (UsageReportScreen). */
     val usageReport: (() -> Unit)? = null,
+    /** Add a Claude account or a provider key (AddAccountScreen); a shared server or a single computer (Me.addsAccounts). */
+    val addAccount: (() -> Unit)? = null,
+    /** Settings › Devices and places (DevicesScreen). */
+    val devices: (() -> Unit)? = null,
 )
 
 /** Settings: Behavior (every switch of how Taskdesk acts, like the iPhone's Behavior page), Usage, and this phone. */
@@ -89,19 +95,25 @@ fun SettingsScreen(
             item {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Head("Usage", Modifier.weight(1f))
-                    TextButton(onClick = actions.refreshUsage, enabled = !offline && !usageRefreshing, modifier = Modifier.padding(top = 16.dp, end = 8.dp)) { Text(if (usageRefreshing) "Checking…" else "Refresh") }
+                    OutlinedButton(onClick = actions.refreshUsage, enabled = !offline && !usageRefreshing, modifier = Modifier.padding(top = 16.dp, end = 16.dp).height(32.dp), contentPadding = PaddingValues(horizontal = 12.dp), shape = RoundedCornerShape(8.dp)) { Text(if (usageRefreshing) "Checking…" else "Refresh", style = MaterialTheme.typography.labelLarge) }
                 }
             }
             actions.usageReport?.let { u -> item { NavRow("Cost", "List price, actually paid, subscriptions, and where it went: per day, kind, category and task.", u) } }
             if (accounts.isEmpty() && providers.isEmpty()) item { Text("Loading…", color = p.inkFaint, modifier = Modifier.padding(horizontal = 16.dp)) }
             items(accounts, key = { "a-" + (it.id ?: it.email) }) { a -> AccountRow(a) }
             items(providers.filter { it.kind != "claude" }, key = { "p-" + it.id }) { pr -> ProviderRow(pr) }
+            actions.addAccount?.let { a -> item { NavRow("Add a Claude account or a key", "A Claude account through Claude's sign-in page, or your own key for OpenRouter and other providers.", a) } }
 
             item { Head("Bug reports") }
             item { NavRow("Report a bug", "Best as a public issue on GitHub that an agent opens for you, with the fix when it can; or privately to the Taskdesk team. You see what is sent.", actions.reportBug) }
             if (bugReports != null) item { InfoRow("GitHub", BugReports.githubLine(bugReports.github)) }
             if (bugReports?.sending == false) item { Text("Sending is off on your Taskdesk: reports stay there.", style = MaterialTheme.typography.bodySmall, color = p.inkFaint, modifier = Modifier.padding(horizontal = 16.dp)) }
             items(bugReports?.reports.orEmpty().sortedByDescending { it.at }, key = { "r-" + it.id }) { r -> ReportRow(r, r.githubTask?.takeIf { r.status == "github" }?.let { t -> { actions.openTask(t) } }) }
+
+            actions.devices?.let { d ->
+                item { Head("Devices") }
+                item { NavRow("Devices and places", "Your computers and phones on the Taskdesk network: add one with a code, remove one. And the places where agents run.", d) }
+            }
 
             if (actions.protected != null || actions.computer != null) item { Head("Access") }
             actions.protected?.let { v -> item { NavRow("Protected", "Protected accounts, website logins and SMS codes: agents get them only with your approval here.", v) } }
@@ -142,9 +154,9 @@ private fun SwitchRow(title: String, sub: String, on: Boolean, enabled: Boolean,
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f).padding(end = 12.dp)) {
             Text(title, color = p.ink)
-            Text(sub, style = MaterialTheme.typography.bodySmall, color = p.inkFaint)
+            HelpText(sub)
         }
-        Switch(checked = on, onCheckedChange = onChange, enabled = enabled)
+        Switch(checked = on, onCheckedChange = onChange, enabled = enabled, colors = tdSwitchColors())
     }
 }
 
@@ -237,6 +249,6 @@ private fun NavRow(title: String, sub: String, onClick: () -> Unit) {
     val p = LocalPalette.current
     Column(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp)) {
         Text(title, color = p.ink)
-        Text(sub, style = MaterialTheme.typography.bodySmall, color = p.inkFaint)
+        HelpText(sub)
     }
 }

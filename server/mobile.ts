@@ -13,9 +13,12 @@ import path from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Duplex } from 'node:stream';
+import { isPlanTool } from '../web/plan.ts';
 import { DATA_DIR, getEvents, getTask, listTasks, shownTasks, type ChatEvent } from './store.ts';
+import { can } from './authz.ts';
 import { LOCAL_CTX, type Ctx } from './ctx.ts';
 import { getPerson, isMultiplayer, listPeople, personByLogin } from './people.ts';
+import { PREVIEW_PREFIX, servePreview } from './preview.ts';
 import { isServer } from './mode.ts';
 import { meshConfig } from './mesh.ts';
 import { requestUrl } from './routes/router.ts';
@@ -32,7 +35,7 @@ import { approveOnPhone } from './itemsonmac.ts';
 import { macGuardShown, macHasCap, macStatus } from './macchannel.ts';
 import { approveMacGrant, denyMacGrant, endMacGrant, macGrantsOf, pairBegin, pairMac, unpairMac, unpairQueued } from './macguard.ts';
 
-type Handler = (req: http.IncomingMessage, res: http.ServerResponse, url: URL) => unknown;
+type Handler = (req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: Ctx) => unknown;
 type ApiHandler = (ctx: Ctx, req: http.IncomingMessage, res: http.ServerResponse, url: URL) => unknown;
 
 export const MOBILE_PORT = Number(process.env.TASKDESK_MOBILE_PORT ?? 5272);
@@ -193,7 +196,7 @@ export function pairLink(ctx: Ctx, host: string | null = tailscaleIp()): PairRes
     if (!ctx.person || ctx.actor.kind !== 'person' || ctx.actor.person !== ctx.person || !getPerson(ctx.person)) return { ok: false, status: 403, error: 'Forbidden' };
     token = mobileTokenFor(ctx.person);
   } else {
-    if (ctx.person !== null) return { ok: false, status: 403, error: 'Forbidden' };
+    if (ctx.person !== null || ctx.via) return { ok: false, status: 403, error: 'Forbidden' };
     token = mobileToken();
   }
   if (!host || !TAILSCALE_V4.test(host)) return { ok: false, status: 503, error: 'Tailscale is not running on this machine, so the phone cannot reach it.' };
@@ -216,19 +219,27 @@ function json(res: http.ServerResponse, status: number, body: unknown) {
   res.end(JSON.stringify(body));
 }
 
-/** Chat events for the phone: tool calls without their (large) input and output. */
-function slimEvents(list: ChatEvent[]) {
+/** Chat events for the phone: tool calls without their (large) input and output. The step list's tools keep theirs
+ *  (small) as `args` and `result`, so the phone apps build the same steps (web/plan.ts, web/plan.cases.json). */
+export function slimEvents(list: ChatEvent[]) {
   // Rewound events (`hidden`) are gone from the conversation: the web hides them too.
-  return list.filter((e) => !(e as { hidden?: boolean }).hidden).map((e) => (e.kind === 'tool' ? { id: e.id, at: e.at, kind: e.kind, name: e.name, summary: e.summary, isError: e.isError } : e));
+  return list.filter((e) => !(e as { hidden?: boolean }).hidden).map((e) => {
+    if (e.kind !== 'tool') return e;
+    const slim = { id: e.id, at: e.at, kind: e.kind, name: e.name, summary: e.summary, isError: e.isError };
+    if (!isPlanTool(e.name)) return slim;
+    return { ...slim, args: e.input.slice(0, 4000), ...(typeof e.result === 'string' ? { result: e.result.slice(0, 300) } : {}) };
+  });
 }
 
-const TASK_ACTIONS = new Set(['reply', 'send-now', 'cancel-queued', 'explain', 'next', 'todo', 'archive', 'unarchive', 'stop', 'resume', 'start-now', 'remind', 'unremind', 'place', 'card-command',
+const TASK_ACTIONS = new Set(['reply', 'react', 'send-now', 'cancel-queued', 'explain', 'next', 'todo', 'archive', 'unarchive', 'stop', 'resume', 'start-now', 'compact', 'clear', 'remind', 'unremind', 'place', 'card-command',
   // A Bot from the phone (docs/bots.md): its settings and End Bot, a rename, and its routines (pause, resume, run now).
   'bot', 'rename', 'pause-job', 'resume-job', 'run-job',
   // The model of a task (the Android app's model picker; the route checks the provider, as on the web).
-  'model']);
+  'model',
+  // Priority on or off (pinned at the top, a pop-up and a time-sensitive push for its cards).
+  'priority']);
 
-/** Which API calls the phone may make. Everything else (terminals, commands, adding or sharing accounts, providers, settings, place setup) stays Mac-only. */
+/** Which API calls the phone may make. Everything else (terminals, commands, sharing or removing accounts, editing providers, settings, place setup) stays on the computer. */
 export function allowed(method: string, parts: string[]): boolean {
   if (parts[0] !== 'api') return false;
   if (parts[1] === 'folders' && parts.length === 2) return method === 'GET';
@@ -236,11 +247,16 @@ export function allowed(method: string, parts: string[]): boolean {
   if ((parts[1] === 'me' || parts[1] === 'people') && parts.length === 2) return method === 'GET';
   // The Bots section and a Bot's stat tiles (hiring stays on the web; a Bot's settings are task actions below).
   if (parts[1] === 'bots' && parts.length === 2) return method === 'GET';
-  // Places: the list (for the new task and a move); adding, removing and the default stay on the Mac.
+  // Places: the list (for the new task, a move and Settings › Devices and places); adding an SSH place, removing one
+  // and the default stay on the web.
   if (parts[1] === 'places' && parts.length === 2) return method === 'GET';
+  // The Taskdesk network (routes/mesh.ts): the person's devices, a one-time join code for a new one, and removing one.
+  // The phone is the person's own (its bearer token), never an agent: mesh.ts refuses agents for both.
+  if (parts[1] === 'mesh') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && parts[2] === 'join' && method === 'POST') || (parts.length === 4 && parts[2] === 'devices' && method === 'DELETE');
   // The Claude accounts and other providers with their usage limits (read only; never a token or key): the usage overview.
   if (parts[1] === 'accounts' && parts.length === 2) return method === 'GET';
-  if (parts[1] === 'providers' && parts.length === 2) return method === 'GET';
+  // POST: add a provider from the phone (below).
+  if (parts[1] === 'providers' && parts.length === 2) return method === 'GET' || method === 'POST';
   // Settings › Usage: list price, actually paid, subscriptions and the breakdowns (read only; the route scopes it: admins
   // see everyone, others their own tasks). Picking an account's plan (POST /api/usage/plan) stays on the web.
   if (parts[1] === 'usage' && parts.length === 2) return method === 'GET';
@@ -250,6 +266,15 @@ export function allowed(method: string, parts: string[]): boolean {
   // rejected, start the automatic re-login (relogin.ts). The routes check who may use or manage the account.
   if (parts[1] === 'accounts' && parts.length === 3 && parts[2] === 'switch') return method === 'POST';
   if (parts[1] === 'accounts' && parts.length === 4 && parts[3] === 'relogin') return method === 'POST' && parts[2] !== 'add';
+  // Adding a Claude account (or signing one in again) from the phone, as on the web's Team page: start the sign-in,
+  // ask for its state, send the code Claude's page shows, cancel. On a shared server and on a single computer
+  // (accounts.ts startAddAccount, startAddAccountLocal); the routes check who may add or manage.
+  if (parts[1] === 'accounts' && parts[2] === 'add') return method === 'POST' && (parts.length === 3 || parts.length === 4 || (parts.length === 5 && (parts[4] === 'code' || parts[4] === 'cancel')));
+  // Providers from the phone: add one of a fixed kind with its own address and key name (the route lets only an admin
+  // add anything else), and on a shared server the person's own key for it (kept in the token store, never sent back).
+  // A single computer takes the key the same way (its Keychain, providers.ts setLocalKey); a single-user server only in
+  // its env file, so there the call stays off the phone.
+  if (parts[1] === 'providers' && parts.length === 4 && parts[3] === 'key') return method === 'POST' && (!isServer() || isMultiplayer());
   // Dictation: the same whisper.cpp transcription and AI clean-up as on the Mac.
   // Voice messages: the recording, transcribed after it was sent (voice.ts).
   if (parts[1] === 'voice') return method === 'POST' && parts.length === 2;
@@ -257,11 +282,14 @@ export function allowed(method: string, parts: string[]): boolean {
   if (parts[1] === 'tasks' && parts.length === 2) return method === 'POST';
   // The person's own "Working as its own chip"; every other setting stays on the Mac.
   if (parts[1] === 'settings' && parts.length === 3 && (parts[2] === 'working-chip' || parts[2] === 'voice' || parts[2] === 'bug-offers')) return method === 'POST';
+  // Settings › Care (routes/care.ts, docs/care.md): the status and the person's own care settings.
+  if (parts[1] === 'care') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && parts[2] === 'settings' && method === 'POST');
   // Bug reports to the Taskdesk team (routes/reports.ts): the list, a preview, sending, an offered report.
   if (parts[1] === 'bug-reports') return (parts.length === 2 && (method === 'GET' || method === 'POST')) || (parts.length === 3 && (parts[2] === 'preview' || parts[2] === 'github' ? method === 'POST' : parts[2] !== 'offer' && method === 'GET'));
   // The Mac channel: the paired computer, the log, "Run on my computer without asking" and "I'm closing my computer"
   // (pairing and unpairing stay on the web).
-  if (parts[1] === 'mac') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && (parts[2] === 'auto' || parts[2] === 'closing') && method === 'POST');
+  // The phone is the person's own: it may also allow or refuse a computer that waits, and undo a refusal.
+  if (parts[1] === 'mac') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && (parts[2] === 'auto' || parts[2] === 'closing' || parts[2] === 'pairing') && method === 'POST') || (parts.length === 4 && parts[2] === 'refused' && parts[3] === 'forget' && method === 'POST');
   // Logins: the person's connector logins and keys (names only), log in again, replace or check a key.
   if (parts[1] === 'logins') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && (parts[2] === 'summary' ? method === 'GET' : ['login', 'check', 'secret'].includes(parts[2]) && method === 'POST'));
   // Attachments for a new task or a reply (photos, files): saved like the Mac's, the message names their paths.
@@ -269,6 +297,9 @@ export function allowed(method: string, parts: string[]): boolean {
   if (parts[1] === 'tasks' && parts.length === 4 && method === 'POST') return TASK_ACTIONS.has(parts[3]);
   // The to-do list: the person's own to-dos and groups (todos.ts), all of it, as on the web.
   if (parts[1] === 'todos') return parts.length <= 4 && (method === 'GET' ? parts.length === 2 : ['POST', 'DELETE'].includes(method));
+  // Issues (routes/issues.ts): the list, one issue, a new one and changes to one; groups, labels, delete and the
+  // Linear import stay on the web.
+  if (parts[1] === 'issues') return parts.length === 2 ? method === 'GET' || method === 'POST' : parts.length === 3 && !['groups', 'labels', 'restore', 'import'].includes(parts[2]) && (method === 'GET' || method === 'POST');
   // The server browser: its status (is there one, which profiles) and a live view ticket. The route itself allows only
   // the person's own profile (ownedProfile), like on the web.
   if (parts[1] === 'browser') return (parts.length === 2 && method === 'GET') || (parts.length === 3 && parts[2] === 'ticket' && method === 'POST');
@@ -412,6 +443,7 @@ export async function vaultRoute(ctx: Ctx, req: http.IncomingMessage, res: http.
         if (body.tier !== 'free' && body.tier !== 'item') throw new Error('tier must be "free" or "item".');
         // An add, never a replacement: a vault of that name goes first (swipe to remove).
         if (vaultsOf(person).some((v) => v.slug === slugOf(String(body.name ?? '')))) throw new Error(`${String(body.name)} is set up already: remove it first.`);
+        if (isOwnVault(person, slugOf(String(body.name ?? '').trim()))) return json(res, 409, { error: 'A Taskdesk vault already has that name. Pick another name.' });
         // The phone's copy first (it must fit this phone's key), so a refused copy leaves nothing behind.
         const k = phoneKeyOf(person);
         if (!k || !isSealed(body.sealed, k.publicKey)) throw new Error('The sealed token does not fit this phone\'s key.');
@@ -474,12 +506,30 @@ export async function vaultRoute(ctx: Ctx, req: http.IncomingMessage, res: http.
   }
 }
 
+/** Whether this phone may open this /preview/ address: single-user always (the tailnet and the token), multiplayer a
+ *  person of this server, like the web (everyone there sees every task; whois names them; no whois: the token alone). */
+async function previewAllowed(req: http.IncomingMessage, url: URL, whois: Whois): Promise<boolean> {
+  if (!isMultiplayer()) return true;
+  const ip = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
+  if (ip === '127.0.0.1' || ip === '::1') return true;
+  const login = await whois(ip);
+  if (login === undefined) return true;
+  return !!login && !!personByLogin(login);
+}
+
 /** The listener's request handler (exported for tests). */
 export function mobileHandler(api: ApiHandler, media: Handler, whois: Whois = tailscaleWhois): http.RequestListener {
   return (req, res) => {
     if (!fromTailnet(req)) return void req.socket.destroy();
     const url = requestUrl(req);
     if (!url) return void res.writeHead(400).end();
+    // A task's files in the phone's web view (preview.ts): a web view cannot send the bearer token with a page's
+    // pictures and scripts, so the preview's own token is the key here, as on the web. On a shared server the phone's
+    // Tailscale login must be a person of this server, when whois knows it.
+    if (url.pathname.startsWith(PREVIEW_PREFIX)) {
+      void previewAllowed(req, url, whois).then((ok) => (ok ? servePreview(req, res, url) : json(res, 404, { error: 'Not found' })));
+      return;
+    }
     mobileCtxFor(req, whois)
       .then((ctx) => {
         if (!ctx) return json(res, 401, { error: 'Unauthorized' });
@@ -488,11 +538,12 @@ export function mobileHandler(api: ApiHandler, media: Handler, whois: Whois = ta
         if (Number(req.headers['content-length'] ?? 0) > limit) return json(res, 413, { error: 'Too large' });
         const method = req.method ?? 'GET';
         const parts = url.pathname.split('/').filter(Boolean);
-        if (url.pathname === '/media' && method === 'GET') return void media(req, res, url);
+        if (url.pathname === '/media' && method === 'GET') return void media(req, res, url, ctx);
         if (url.pathname === '/api/tasks' && method === 'GET') return json(res, 200, shownTasks().map((t) => { const preview = previewOf(t); return preview ? { ...t, preview } : t; }));
         if (parts[0] === 'api' && parts[1] === 'tasks' && parts[3] === 'events' && parts.length === 4 && method === 'GET') {
           const task = getTask(parts[2]);
-          if (!task) return json(res, 404, { error: 'No such task' });
+          // Same rule as the web's events route: the WhatsApp chat is its owner's alone (authz.ts `can`).
+          if (!task || !can(ctx, task, 'read')) return json(res, 404, { error: 'No such task' });
           return json(res, 200, slimEvents(getEvents(task.id)));
         }
         if (parts[0] === 'api' && parts[1] === 'push' && parts.length <= 3 && method === 'POST') return pushRoute(ctx, req, res, parts[2]);

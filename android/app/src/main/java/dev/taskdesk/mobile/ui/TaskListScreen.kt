@@ -51,20 +51,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.taskdesk.mobile.Priority
 import dev.taskdesk.mobile.RemindTimes
 import dev.taskdesk.mobile.Segment
+import dev.taskdesk.mobile.TeamRule
 import dev.taskdesk.mobile.View
 import dev.taskdesk.mobile.ViewRule
+import dev.taskdesk.mobile.Viewer
+import dev.taskdesk.mobile.Who
 import dev.taskdesk.mobile.api.BotStats
 import dev.taskdesk.mobile.api.TaskItem
 
-/** What a segment lists, newest on top; Active has Needs you first, then Working (the iPhone's order). */
+/** What a segment lists, newest on top; Active has Needs you first, then Working (the iPhone's order). Priority tasks
+ *  are pinned above the rest, in the same order among themselves (Priority.first). */
 fun listFor(tasks: List<TaskItem>, segment: Segment, now: Double = System.currentTimeMillis().toDouble(), workingChip: Boolean = false): List<Pair<View, TaskItem>> =
     tasks.map { ViewRule.viewOf(it, now) to it }
         // A Bot idle between wake-ups shows only in the Bots section (docs/bots.md), not in Flows.
         .filter { (v, t) -> Segment.of(v, workingChip) == segment && !(v == View.WORKFLOWS && t.isBot) }
         .sortedWith(compareBy<Pair<View, TaskItem>> { if (it.first == View.INPUT) 0 else 1 }
             .thenByDescending { if (segment == Segment.ARCHIVE) it.second.archivedTime else it.second.listTime })
+        .let { Priority.first(it, { p -> p.second }, now) }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -79,9 +85,15 @@ fun TaskListScreen(
     workingChip: Boolean = false,
     offline: Boolean = false,
     bots: List<BotStats> = emptyList(),
+    viewer: Viewer = Viewer.SINGLE,
+    who: Who = Who.MINE,
+    onWho: (Who) -> Unit = {},
 ) {
     val p = LocalPalette.current
     val segments = Segment.shown(workingChip)
+    // Shared server: Mine or Everyone (web/team.ts filterTasks); a teammate's tasks show only under Everyone.
+    val shown = TeamRule.filter(tasks, who, viewer)
+    val everyone = viewer.shared && who == Who.ALL
     Scaffold(
         containerColor = p.bg,
         floatingActionButton = {
@@ -97,7 +109,7 @@ fun TaskListScreen(
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             val labels = segments.map { s ->
-                val count = if (s == Segment.ACTIVE) tasks.count { ViewRule.viewOf(it) == View.INPUT } else 0
+                val count = if (s == Segment.ACTIVE) shown.count { ViewRule.viewOf(it) == View.INPUT } else 0
                 val label = Segment.label(s, workingChip)
                 if (count > 0) "$label $count" else label
             }
@@ -118,16 +130,23 @@ fun TaskListScreen(
                     }
                 }
             }
+            if (viewer.shared) SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp).padding(bottom = 4.dp)) {
+                Who.entries.forEachIndexed { i, w ->
+                    SegmentedButton(selected = who == w, onClick = { onWho(w) }, shape = SegmentedButtonDefaults.itemShape(i, Who.entries.size), icon = {}) {
+                        Text(w.label, maxLines = 1, style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
             if (offline) Text("Offline · view only", color = p.inkFaint, style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
             if (error != null) Text(error, color = p.danger, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
-            val rows = listFor(tasks, segment, workingChip = workingChip)
+            val rows = listFor(shown, segment, workingChip = workingChip)
             // The Bots section, under Active (the iPhone's): each Bot with its state; a tap opens its chat.
             val botRows = if (segment == Segment.ACTIVE) bots else emptyList()
             if (loaded && rows.isEmpty() && botRows.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
                         when (segment) {
-                            Segment.ACTIVE -> "Nothing needs you."
+                            Segment.ACTIVE -> if (everyone) "Nothing waits for anyone." else "Nothing needs you."
                             Segment.WORKING -> "No agent at work."
                             Segment.LATER -> "No reminders."
                             Segment.ARCHIVE -> "Nothing archived."
@@ -165,7 +184,17 @@ private fun TaskRow(t: TaskItem, v: View, onClick: () -> Unit) {
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
+                // Priority: an amber bolt before the title, and how long it still lasts when it has an end.
+                val priority = t.isPriority()
+                if (priority) {
+                    Icon(Glyphs.Bolt, "Priority", tint = p.amber, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
                 Text(t.title.ifBlank { "New task" }, fontWeight = FontWeight.Medium, color = p.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (priority) Priority.left(t)?.let { left ->
+                    Text(left, style = MaterialTheme.typography.labelSmall, color = p.amber, fontWeight = FontWeight.Medium, maxLines = 1)
+                    Spacer(Modifier.width(8.dp))
+                }
                 // Later: when it comes back, the reason it is there; else how long ago it changed.
                 val back = t.remindAt?.takeIf { v == View.REMINDERS }
                 Text(
@@ -175,7 +204,8 @@ private fun TaskRow(t: TaskItem, v: View, onClick: () -> Unit) {
                 )
             }
             // Working: what the agent does now. Else what the task is about (the chip below already says Question or Done).
-            val line = if (v == View.WORKING) t.now?.text?.let { "Now: $it" } ?: "Working" else t.preview
+            // Waiting for room (server/placement.ts): the web's row says so; Start now is in its chat's header.
+            val line = if (t.placeWait != null) "Waiting for room" else if (v == View.WORKING) t.now?.text?.let { "Now: $it" } ?: "Working" else t.preview
             if (line != null) Text(line, style = MaterialTheme.typography.bodyMedium, color = p.inkMuted, maxLines = 2, overflow = TextOverflow.Ellipsis)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (v == View.INPUT && t.pendingLabel != null) {

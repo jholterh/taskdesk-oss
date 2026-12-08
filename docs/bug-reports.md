@@ -4,14 +4,20 @@ People report bugs and ideas to the Taskdesk team from every client, in a few se
 when it hits an error. Same feature on the web, the desktop app (Mac, Windows, Linux), the iPhone and Android.
 
 **GitHub is the preferred way.** Taskdesk is open source and built by agents, so a report works best as an issue in
-`linedesk/taskdesk` (`TASKDESK_REPORT_REPO`) and, when the cause is in reach, a pull request with the fix: the
-project then improves itself. "Take it to GitHub" (the report sheet's main button) and "Fix it on GitHub" (the first
+`taskdeskdev/taskdesk` (`TASKDESK_REPORT_REPO`) and, when the cause is in reach, a pull request with the fix: the
+project then improves itself. "Take it to GitHub" (the report sheet's main button) and "Report it" (the first
 option of an offer card, `bug-github`) start a new task of the person (`startGithubReport` in `routes/tasks.ts`,
 prompt `githubReportPrompt` in `prompts.ts`) with the masked report (no screenshot) and the person's words. Its agent
 signs the person in to GitHub when needed (a command card), follows CONTRIBUTING.md ("Report with your agent"):
 searches for the same issue, shows the issue text on a card before it posts, opens it with the template, and when it
 can, makes the fix in a fork or a worktree with a test and opens a pull request (`Fixes #…`); it never merges.
 The setup checklist's GitHub step says so too. Sending privately to the team (below) stays for what should not be public.
+
+**Nothing leaves without the person's click, with one exception: care.** Everything on this page waits for the
+person. The nightly care run ([care.md](care.md)) reports failures whose cause is in Taskdesk itself on its own, as an
+issue in the same repo (a duplicate gets a comment instead), with the same masked report and no screenshot, or through
+the private endpoint without a GitHub login. That is on by default and switched in Settings › Care ("Report problems in
+Taskdesk": Issue, Issue and fix, Off); only the person changes it. The manual flows below do not change.
 
 ## What a person sees
 
@@ -25,14 +31,16 @@ The setup checklist's GitHub step says so too. Sending privately to the team (be
   the team's server answers".
 - **Offers** (a card in the task): when a turn ends in an error (not limits, sign-ins, an offline computer), or the
   orchestrator sees Taskdesk itself misbehave (its JSON field `bug`), the task gets the card "Report this error to the
-  Taskdesk team?" with Fix it on GitHub / Send privately (only while sending is on) / See it first / Not now / Never ask. It is an `ask` card with
+  Taskdesk team?" with Report it / See it first / Not now, and Send privately (only while sending is on) and Never ask in its ⋯ menu
+  (`more: true`; their keys 2 and 5 still work). It is an `ask` card with
   `proposal: {kind: 'bug', report: <id>}`, so every client already shows it. Text typed in the reply box goes into the
   report as the person's note (option + note). "See it first" (`bug-look`) leaves the card open and answers
   `{open: 'report', report, task}`: the client opens its report sheet for that offered report (prefilled from
   `GET /api/bug-reports/<id>`), and Send there passes `offer: <id>`, which also answers the card.
   At most one offer per error and day; none while another card is open; "Never ask" (or ⌘K / Settings, the phones'
   Behavior page) turns offers off (`bugOffers`, `POST /api/settings/bug-offers {on}`).
-- Settings › Bug reports (web), the same list on the phones: the person's sent reports with their state.
+- Settings › Bug reports (web): the person's sent reports with their state. On the iPhone the section keeps only
+  Report a bug and GitHub; one row "Show all reported bugs" opens the list on its own page.
 
 ## API (server/routes/reports.ts; the phone listener allows all but `offer`)
 

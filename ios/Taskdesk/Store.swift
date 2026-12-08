@@ -43,6 +43,9 @@ final class Store: ObservableObject {
     /// The to-do list's own to-dos and groups (server/todos.ts), loaded with the task list.
     @Published var ownTodos: [OwnTodo] = []
     @Published var todoGroups: [TodoGroup] = []
+    /// The issue tracker (server/issues.ts), loaded with the task list; nil while the server has none (an older
+    /// server answers 404 or the phone listener refuses): then the Issues tab hides.
+    @Published var issueList: IssueList?
     /// A background call that failed after the screen already showed it (a new task that did not start).
     @Published var failure: String?
     /// The text of a new task that did not start: the New task sheet opens with it again.
@@ -108,12 +111,16 @@ final class Store: ObservableObject {
     func unpair() {
         let told = pairing.flatMap { $0.isDemo ? nil : Push.shared.forget($0) }
         Pairing.clear(after: told)
+        PwShared.clear()  // the vaults as last seen, waiting saves and the extension's server go with the pairing
         pairing = nil
         server = []; local = [:]; tasks = []
         me = nil; people = [:]
     }
 
     var multiplayer: Bool { me?.multiplayer == true }
+    /// Claude accounts and provider keys can be added from the phone (AddAccountView.swift): a shared server, and a single
+    /// computer from the server version that sends `addsAccounts`.
+    var addsAccounts: Bool { me?.addsAccounts ?? multiplayer }
     /// Settings › Protected: only when the server has protected connectors or website logins (older servers: always).
     var showProtected: Bool {
         guard let c = me?.caps else { return true }
@@ -185,6 +192,7 @@ final class Store: ObservableObject {
 
     /// After the app opens: try again fast until the list is in, so an old list never stays (the timer polls every 4 s).
     private func refreshAfterOpen() async {
+        if let api { Task { await PwShared.sendSaves(api) } }
         for wait in [0.0, 1, 2, 3] {
             if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
             guard updating else { return } // a poll got the list already
@@ -214,6 +222,7 @@ final class Store: ObservableObject {
             withAnimation(.snappy) { fetched = true; publish() }
             ChatCache.prefetch(list, api: api)
             if let page = try? await api.todos(), page.todos != ownTodos || page.groups != todoGroups { ownTodos = page.todos; todoGroups = page.groups }
+            await loadIssues()
             if me?.caps?.bots == true, let b = try? await api.bots(), b != bots { withAnimation(.snappy) { bots = b } }
             error = nil
             if offline { offline = false }
@@ -236,15 +245,21 @@ final class Store: ObservableObject {
         return ok
     }
 
-    var needsInput: [TaskItem] { inView(.input).sorted { $0.listTime > $1.listTime } }
-    var working: [TaskItem] { inView(.working).sorted { $0.listTime > $1.listTime } }
+    var needsInput: [TaskItem] { Store.pinned(inView(.input).sorted { $0.listTime > $1.listTime }) }
+    var working: [TaskItem] { Store.pinned(inView(.working).sorted { $0.listTime > $1.listTime }) }
     /// Without the Bots between their runs: they are in the Bots section (web/view.ts botAway; the iPhone has no search).
     var workflows: [TaskItem] {
         let now = Date().timeIntervalSince1970 * 1000, botsOn = me?.caps?.bots == true
-        return inView(.workflows).filter { !$0.botAway(now: now, botsOn: botsOn) }.sorted { $0.listTime > $1.listTime }
+        return Store.pinned(inView(.workflows).filter { !$0.botAway(now: now, botsOn: botsOn) }.sorted { $0.listTime > $1.listTime })
     }
-    var reminders: [TaskItem] { inView(.reminders).sorted { ($0.remindAt ?? 0) < ($1.remindAt ?? 0) } }
-    var archived: [TaskItem] { inView(.archived).sorted { $0.archivedTime > $1.archivedTime } }
+    var reminders: [TaskItem] { Store.pinned(inView(.reminders).sorted { ($0.remindAt ?? 0) < ($1.remindAt ?? 0) }) }
+    var archived: [TaskItem] { Store.pinned(inView(.archived).sorted { $0.archivedTime > $1.archivedTime }) }
+
+    /// Priority tasks first, each part in the order it had (a stable split, not a sort).
+    nonisolated static func pinned(_ list: [TaskItem], now: Double = Date().timeIntervalSince1970 * 1000) -> [TaskItem] {
+        let top = list.filter { $0.isPriority(now: now) }
+        return top.isEmpty ? list : top + list.filter { !$0.isPriority(now: now) }
+    }
 
     private func inView(_ v: Section4) -> [TaskItem] { tasks.filter { $0.view == v && shown($0) } }
 
@@ -258,7 +273,9 @@ final class Store: ObservableObject {
             if b.notify == "team" { return inTeam }
             return (b.manager ?? o) == person
         }()
-        return t.bot != nil && t.view == .input ? asksMe : !isTeammates(t)
+        // A task without an owner is the admin's (web/team.ts isMine).
+        let mine = t.owner.map { $0 == person } ?? (me?.admin == true)
+        return t.bot != nil && t.view == .input ? asksMe : mine
     }
 
     /// One open to-do in "Your to-dos": the task it belongs to and its index on the done card.

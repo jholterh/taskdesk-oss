@@ -24,6 +24,14 @@ export const I = {
       <path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" />
     </Svg>
   ),
+  // An image in a reply's quote (Chat.tsx QuoteBlock).
+  image: ({ size = 14 }: { size?: number } = {}) => (
+    <Svg size={size}>
+      <rect x="3" y="3" width="18" height="18" rx="2.5" />
+      <circle cx="9" cy="9" r="2" />
+      <path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21" />
+    </Svg>
+  ),
   refresh: () => (
     <Svg size={14}>
       <path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" />
@@ -105,6 +113,13 @@ export const I = {
     <Svg size={13}>
       <rect x="3" y="4" width="18" height="5" rx="1" />
       <path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M12 18v-6M9.5 14.5L12 12l2.5 2.5" />
+    </Svg>
+  ),
+  // The preview's element picker: a mouse pointer on a dashed box (like the Claude desktop app's).
+  pick: () => (
+    <Svg>
+      <path d="M9 3H5a2 2 0 0 0-2 2v4M3 13v2M13 3h2M19 3a2 2 0 0 1 2 2v2M3 19a2 2 0 0 0 2 2h4"/>
+      <path d="M12 12l3.6 9 1.4-3.9 3.9-1.4z" />
     </Svg>
   ),
   artifact: () => (
@@ -204,6 +219,12 @@ export const I = {
       <path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4" />
     </Svg>
   ),
+  sidebar: () => (
+    <Svg>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M8 8v8" />
+    </Svg>
+  ),
   panel: () => (
     <Svg>
       <rect x="3" y="4" width="18" height="16" rx="2" />
@@ -226,6 +247,11 @@ export const I = {
   chevron: () => (
     <Svg size={14}>
       <path d="m9 6 6 6-6 6" />
+    </Svg>
+  ),
+  chevronDown: () => (
+    <Svg size={14}>
+      <path d="m6 9 6 6 6-6" />
     </Svg>
   ),
   check: () => (
@@ -270,6 +296,13 @@ export const I = {
       <path d="M4 21a8 8 0 0 1 16 0" />
     </Svg>
   ),
+  people: () => (
+    <Svg size={14}>
+      <circle cx="9" cy="8" r="3.5" />
+      <path d="M2.5 20a6.5 6.5 0 0 1 13 0" />
+      <path d="M16 4.6a3.5 3.5 0 0 1 0 6.8M18 14a6.5 6.5 0 0 1 3.5 6" />
+    </Svg>
+  ),
   server: () => (
     <Svg size={14}>
       <rect x="3" y="4" width="18" height="7" rx="2" />
@@ -293,6 +326,20 @@ export const I = {
     <Svg size={13}>
       <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
       <path d="M3 3v5h5" />
+    </Svg>
+  ),
+  react: () => (
+    <Svg size={14}>
+      <path d="M21 11.5A9 9 0 1 1 12.5 3" />
+      <path d="M8.5 14.5a4.5 4.5 0 0 0 7 0" />
+      <path d="M9 9.5h.01M15 9.5h.01" />
+      <path d="M19 2v6M16 5h6" />
+    </Svg>
+  ),
+  speak: () => (
+    <Svg size={14}>
+      <path d="M11 5 6 9H3v6h3l5 4V5z" />
+      <path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" />
     </Svg>
   ),
   reply: () => (
@@ -375,10 +422,28 @@ export const I = {
       <path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.3M12 17h.01" />
     </Svg>
   ),
+  keyboard: () => (
+    <Svg size={15}>
+      <rect x="2.5" y="6" width="19" height="12" rx="2" />
+      <path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M6.5 14h.01M17.5 14h.01M9.5 14h5" />
+    </Svg>
+  ),
+  gauge: () => (
+    <Svg size={15}>
+      <path d="M4.5 17a8.5 8.5 0 1 1 15 0" />
+      <path d="m12 13 3.5-4" />
+      <circle cx="12" cy="13.5" r="1" />
+    </Svg>
+  ),
+  signOut: () => (
+    <Svg size={15}>
+      <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" />
+    </Svg>
+  ),
 };
 
 /** Status mark for a task row: spinner (working), filled dot (needs you), check (done), cross (error). */
-export function TaskMark({ busy, pending, status, view }: { busy: boolean; pending: string | null; status: string; view?: string }) {
+export function TaskMark({ busy, pending, status, view, loginExpired }: { busy: boolean; pending: string | null; status: string; view?: string; loginExpired?: boolean | null }) {
   if (busy) return <span className="spin" aria-label="Working" />;
   if (status === 'archived' && view !== 'workflows') return <span className="mark ring" aria-label="Archived" />;
   if (view === 'reminders')
@@ -401,6 +466,6 @@ export function TaskMark({ busy, pending, status, view }: { busy: boolean; pendi
       </span>
     );
   if (pending === 'error') return <span className="mark bad" aria-label="Error" />;
-  if (pending === 'limit') return <span className="mark limit" aria-label="Usage limit" />;
+  if (pending === 'limit') return <span className="mark limit" aria-label={loginExpired ? 'Login expired' : 'Usage limit'} />;
   return <span className="mark needs" aria-label="Needs you" />;
 }

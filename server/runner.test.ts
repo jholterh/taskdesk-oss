@@ -54,6 +54,10 @@ if grep -q tok-xorg "$L/$unit.secrets"; then
   echo '{"type":"assistant","message":{"id":"m1","type":"message","role":"assistant","model":"x","content":[{"type":"text","text":"Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead, or ask your admin to enable access"}],"stop_reason":null,"usage":{}},"parent_tool_use_id":null,"session_id":"s1","uuid":"u1"}'
   exit 1
 fi
+if [ -e "$L/busy-$unit" ]; then
+  echo "Failed to start transient service unit: Unit $unit.service was already loaded or has a fragment file." >&2
+  exit 1
+fi
 echo "no claude here" >&2
 exit 1
 `,
@@ -93,6 +97,19 @@ test('a turn runs as the owner in the task unit; the token goes on stdin; the ac
   assert.equal(t.pending, 'error', 'the fake Claude Code fails: the task shows the error');
   const ev = store.getEvents(task.id).find((e) => e.kind === 'user');
   assert.ok(ev?.kind === 'user' && ev.by === 'person' && ev.person === 'sam');
+});
+
+test('a unit still running from before (its name is taken) is stopped, so the next start gets a free unit', async () => {
+  const task = ownTask('sam');
+  const unit = unitForTask(task.id);
+  fs.writeFileSync(path.join(log, `busy-${unit}`), '');
+  const before = fs.existsSync(path.join(log, 'stop')) ? fs.readFileSync(path.join(log, 'stop'), 'utf8') : '';
+  await send(task.id, 'hello', 'continue', 'person', undefined, { person: 'sam' });
+  const stops = () => (fs.existsSync(path.join(log, 'stop')) ? fs.readFileSync(path.join(log, 'stop'), 'utf8') : '').slice(before.length).split('\n');
+  for (let i = 0; i < 100 && !stops().includes(unit); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.ok(stops().includes(unit), 'the busy unit was stopped');
+  fs.rmSync(path.join(log, `busy-${unit}`));
+  if (!before) fs.rmSync(path.join(log, 'stop'), { force: true }); // later tests count the stops from none
 });
 
 test('a teammate replies: the event names them, the turn still runs as the owner', async () => {
@@ -299,9 +316,26 @@ test('a bare Claude Code crash is tried again twice, an error with a cause is no
   assert.equal(d(undefined, 1), null);
 });
 
+test('a lost session and short API or network errors are tried again too', async () => {
+  const { crashRetryDelay, SESSION_LOST } = await import('./runner.ts');
+  const d = (e: string | undefined, n: number) => crashRetryDelay(e, n, 3);
+  const lost = 'Claude Code returned an error result: No conversation found with session ID: a0cfcb56-d0cb-42aa-a1c4-5fa8d64b2816';
+  assert.ok(SESSION_LOST.test(lost));
+  assert.equal(d(lost, 1), 2, 'at once: the next try starts a new session');
+  assert.equal(d(lost, 2), 60);
+  assert.equal(d(lost, 4), null);
+  assert.equal(d('API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', 1), 30);
+  assert.equal(d('API Error: 500 Internal server error', 2), 60);
+  assert.equal(d('read ECONNRESET', 1), 30);
+  assert.equal(d('fetch failed', 3), 90);
+  assert.equal(d('Claude Code returned an error result: Prompt is too long', 1), null);
+  assert.equal(d('API Error: 400 invalid_request_error', 1), null);
+});
+
 test('a task on the Mac waits for it when the session ended because the Mac was gone', async () => {
   const { macWentAway } = await import('./runner.ts');
   assert.ok(macWentAway('The Mac is not connected.', false));
+  assert.ok(macWentAway('The computer is not connected.', false));
   assert.ok(macWentAway('Could not reach the Mac: no answer', true));
   assert.ok(macWentAway('Claude Code process terminated by signal SIGTERM', false), 'the channel dropped with the session');
   assert.ok(!macWentAway('Claude Code process terminated by signal SIGTERM', true), 'a crash while connected: the crash retry');
@@ -367,7 +401,7 @@ test('a new message while the Mac has been away longer than the grace runs on th
     assert.equal(t.place, undefined);
     assert.ok(!t.macWait, 'no wait for the Mac');
     assert.ok(fs.existsSync(path.join(log, `${unitForTask(task.id)}.args`)), 'the turn ran on the server');
-    assert.ok(!store.getEvents(task.id).some((e) => e.kind === 'error' && /Mac is not connected/.test(e.text)));
+    assert.ok(!store.getEvents(task.id).some((e) => e.kind === 'error' && /(Mac|computer) is not connected/.test(e.text)));
   } finally {
     delete process.env.TASKDESK_MAC_GRACE_MS;
   }

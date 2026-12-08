@@ -17,8 +17,22 @@ import SwiftUI
 
     var unlocked: Bool { !opened.isEmpty }
 
+    /// Pages of these vaults on screen (the list and a vault pushed from it). Pushing a vault hides the list, so the
+    /// list's onDisappear alone must not lock: only leaving all of them (or the app going to the background) does.
+    private var shown = 0
+    func appeared() { shown += 1 }
+    func disappeared() {
+        shown -= 1
+        // A push shows the new page before or after the old one leaves; look again once the move is done.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(600))
+            if shown <= 0 { lock() }
+        }
+    }
+
     func load(_ api: API?) async {
         guard let api else { return }
+        await PwShared.sendSaves(api)
         do {
             page = try JSONDecoder().decode(PwPage.self, from: await api.send("/api/vault/passwords", timeout: 15))
             error = nil
@@ -65,11 +79,15 @@ import SwiftUI
     /// The usernames for the logins iOS offers above the keyboard (only after an unlock: they are sealed).
     private func publishAutoFill() {
         guard let page else { return }
-        var entries: [(host: String, user: String, record: String)] = []
+        var entries: [PwShared.Entry] = []
         for v in page.vaults where opened[v.slug] != nil {
-            for it in v.items where !it.archived && it.kind == "login" && it.fields["password"] != nil {
+            for it in v.items where !it.archived && it.kind == "login" && (it.fields["password"] != nil || it.fields["otp"] != nil) {
                 let user = value(v, it, "username") ?? ""
-                for h in it.hosts { entries.append((h, user, "\(v.slug)/\(it.id)")) }
+                for h in it.hosts { entries.append(.init(host: h, user: user, record: "\(v.slug)/\(it.id)", title: it.title, password: it.fields["password"] != nil, code: it.fields["otp"] != nil)) }
+            }
+            for it in v.items where !it.archived && it.kind == "passkey" {
+                guard let pk = value(v, it, "passkey").flatMap({ try? PwPasskey.parse($0) }) else { continue }
+                entries.append(.init(host: pk.rpId, user: pk.userName, record: "\(v.slug)/\(it.id)", title: it.title, password: false, code: false, passkey: pk))
             }
         }
         PwShared.publish(entries)
@@ -145,13 +163,14 @@ struct PasswordVaultsLink: View {
         Section {
             NavigationLink { PasswordVaultsView() } label: { Label("Passwords", systemImage: "key.horizontal") }
         } footer: {
-            Text("Your vaults in Taskdesk: open, change, and set how much agents may use them.")
+            HelpText("Your vaults in Taskdesk: open, change, and set how much agents may use them.")
         }
     }
 }
 
 struct PasswordVaultsView: View {
     @EnvironmentObject var store: Store
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var s = PwSession()
 
     var body: some View {
@@ -172,7 +191,7 @@ struct PasswordVaultsView: View {
                         }
                     }
                 } footer: {
-                    Text(s.unlocked ? "Open until you leave this page." : "To fill passwords in Safari and other apps: iOS Settings › General › AutoFill & Passwords › turn on Taskdesk.")
+                    HelpText(s.unlocked ? "Open until you leave this page." : "To fill passwords in Safari and other apps: iOS Settings › General › AutoFill & Passwords › turn on Taskdesk.")
                 }
                 Section {
                     if s.unlocked {
@@ -188,7 +207,9 @@ struct PasswordVaultsView: View {
         .navigationTitle("Passwords")
         .task { await s.load(store.api) }
         .refreshable { await s.load(store.api) }
-        .onDisappear { s.lock() }
+        .onAppear { s.appeared() }
+        .onDisappear { s.disappeared() }
+        .onChange(of: scenePhase) { _, p in if p == .background { s.lock() } }
     }
 }
 
@@ -209,14 +230,14 @@ struct PwVaultView: View {
                     Picker(selection: Binding(get: { v.level }, set: { l in Task { await s.setLevel(store.api, vault: v, level: l) } })) {
                         ForEach(PwLevel.all, id: \.self) { l in Label(PwLevel.name(l), systemImage: PwLevel.icon(l)).tag(l) }
                     } label: { Text("Agents") }
-                } footer: { Text(PwLevel.detail(v.level) + (s.unlocked ? "" : " Making it less protected needs the vault open.")) }
+                } footer: { HelpText(PwLevel.detail(v.level) + (s.unlocked ? "" : " Making it less protected needs the vault open.")) }
                 let items = v.items.filter { !$0.archived && (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.hosts.contains { $0.localizedCaseInsensitiveContains(query) }) }.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
                 Section {
                     ForEach(items) { it in
                         Button { editing = it } label: {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(it.title).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
-                                Text(s.value(v, it, "username") ?? it.hosts.first ?? (it.kind == "card" ? "•••• \(it.last4 ?? "")" : it.kind)).font(.caption).foregroundStyle(.secondary)
+                                Text((it.kind == "passkey" ? "Passkey · " : "") + (s.value(v, it, "username") ?? it.hosts.first ?? (it.kind == "card" ? "•••• \(it.last4 ?? "")" : it.kind))).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                         .swipeActions { Button("Delete", role: .destructive) { Task { await s.delete(store.api, vault: v, item: it) } } }
@@ -226,6 +247,8 @@ struct PwVaultView: View {
         }
         .searchable(text: $query)
         .navigationTitle(vault?.name ?? "")
+        .onAppear { s.appeared() }
+        .onDisappear { s.disappeared() }
         .toolbar {
             if s.unlocked { Button { adding = true } label: { Image(systemName: "plus") } }
         }
@@ -256,9 +279,15 @@ struct PwItemEditor: View {
             Form {
                 Section {
                     TextField("Title", text: $title)
-                    TextField("Website", text: $url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    if item?.kind == "passkey" { LabeledContent("Website", value: url) } else {
+                        TextField("Website", text: $url).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
                 }
-                if item?.kind == "card" {
+                if item?.kind == "passkey" {
+                    Section {
+                        LabeledContent("Account", value: canRead ? (s.value(vault, item!, "username") ?? "") : "••••")
+                    } footer: { Text("A passkey for \(item?.hosts.first ?? "this site"). Taskdesk signs in with it when the site asks (Settings › General › AutoFill & Passwords › Taskdesk). Agents never use it.") }
+                } else if item?.kind == "card" {
                     Section { Text("Cards: •••• \(item?.last4 ?? "")\(item?.exp.map { " · \($0)" } ?? ""). Change cards in Taskdesk.").font(.caption).foregroundStyle(.secondary) }
                 } else if canRead {
                     Section {
@@ -284,7 +313,7 @@ struct PwItemEditor: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         Task {
-                            let values = canRead && item?.kind != "card" ? ["username": username, "password": password, "otp": otp, "notes": notes] : [:]
+                            let values = canRead && item?.kind != "card" && item?.kind != "passkey" ? ["username": username, "password": password, "otp": otp, "notes": notes] : [:]
                             if await s.save(store.api, vault: vault, item: item, title: title, url: url, values: values) { dismiss() }
                         }
                     }
@@ -303,6 +332,23 @@ struct PwItemEditor: View {
                     notes = s.value(vault, item, "notes") ?? ""
                 }
             }
+        }
+    }
+}
+
+extension PwShared {
+    /// The app's half of saving from other apps: tells the extension where to send a save itself (a Tailscale pairing
+    /// only; the Taskdesk network needs the app's node) and sends the saves that waited. Each time the app opens.
+    @MainActor static func sendSaves(_ api: API) async {
+        let p = api.pairing
+        setServer(p.mesh == nil && !p.isDemo ? p.baseURL.map { Server(base: $0.absoluteString, token: p.token) } : nil)
+        guard !pending().isEmpty, !p.isDemo else { return }
+        let sent = await flush { body in
+            do { _ = try await api.send("/api/vault/passwords/item", method: "POST", body: body, timeout: 15) }
+            catch APIError.offline(_), APIError.viewOnly, APIError.mesh(_) { throw PwSave.Offline() }
+        }
+        if sent > 0, let page = try? JSONDecoder().decode(PwPage.self, from: await api.send("/api/vault/passwords", timeout: 15)) {
+            save(page, keyBlob: LoginsKey.secureEnclaveBlob())
         }
     }
 }

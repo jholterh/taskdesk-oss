@@ -1,12 +1,14 @@
 import { localizeKeys } from './keys.ts';
 import { Component, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { startTooltips } from './tooltip.ts';
 import '@fontsource/geist/400.css';
 import '@fontsource/geist/500.css';
 import '@fontsource/geist/600.css';
 import '@fontsource/geist-mono/400.css';
 import '@fontsource/geist-mono/500.css';
 import './styles.css';
+import './featurestyles.ts';
 import { App } from './App.tsx';
 import { reportError, watchErrors } from './errors.ts';
 import { BugReport } from './BugReport.tsx';
@@ -84,6 +86,7 @@ function onReloadKey(e: KeyboardEvent) {
   if (e.key === 'r' || e.key === 'R') location.reload();
 }
 
+startTooltips();
 createRoot(document.getElementById('root')!).render(
   <Crashed>
     <App />

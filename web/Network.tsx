@@ -1,6 +1,7 @@
 // Settings › Devices › Taskdesk network (server/mesh.ts, docs/mesh.md): the server's own network, no Tailscale account.
-// My devices on it, and a one-time code to add one: the desktop app takes the code on its start page, the phone app
-// scans it as a QR code, the desktop app gets it as text to paste (no QR: it is on a computer, not a camera).
+// My devices on it, and a one-time code to add one: the phone apps (iPhone and Android) scan it as a QR code, the
+// desktop app gets it as text to paste on its start page (no QR: it is on a computer, not a camera). The phone apps
+// have the same page (Settings › Devices and places: ios DevicesView.swift, android DevicesScreen.kt).
 // C adds a computer, P a phone; the code is valid for 30 minutes and is never shown again.
 import { useCallback, useEffect, useState } from "react";
 import QRCode from "qrcode";
@@ -73,7 +74,7 @@ export function NetworkPage({ flash }: { flash: (text: string) => void }) {
   return (
     <>
       <SetTitle title="Taskdesk network">
-        <button type="button" className="btn sm" onClick={() => void add("phone")} data-tip="A code for the phone app · P">
+        <button type="button" className="btn sm" onClick={() => void add("phone")} data-tip="A QR code for the phone app on another phone · P">
           Add a phone
         </button>
         <button type="button" className="btn sm primary" onClick={() => void add("desktop")} data-tip="A code for the desktop app on another computer · C">
@@ -83,7 +84,7 @@ export function NetworkPage({ flash }: { flash: (text: string) => void }) {
       {error && <div className="mrow field-error">{error}</div>}
       {join && (
         <SetGroup
-          title={join.kind === "phone" ? "Scan it with the phone app" : "Paste it into the desktop app's start page"}
+          title={join.kind === "phone" ? "Scan it with the phone app" : "Paste it into the desktop app on the other computer"}
           tip="The device joins this server's own network with it; no Tailscale or other account"
           note={`Valid once, until ${new Date(join.expires).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}. Keep it private: whoever uses it acts as you.`}
         >
@@ -94,7 +95,7 @@ export function NetworkPage({ flash }: { flash: (text: string) => void }) {
           ) : (
             <div className="mrow join-code">
               <code className="mono">{join.code}</code>
-              <button type="button" className="btn sm" onClick={() => void copy()} data-tip="Copies the code to paste on the other computer">
+              <button type="button" className="btn sm" onClick={() => void copy()} data-tip="Paste it on the desktop app's start page, or in its menu: File › Change Server…">
                 Copy
               </button>
             </div>
