@@ -77,7 +77,7 @@ function download(title: string, html: string) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function FullView({ id: startId, taskId, title, versions, onClose }: { id: string; taskId: string; title: string; versions: WidgetVersion[]; onClose: () => void }) {
+export function FullView({ id: startId, taskId, title, versions, onClose }: { id: string; taskId: string; title: string; versions: WidgetVersion[]; onClose: () => void }) {
   // Like Conductor's top bar: the title, which version ("Latest" or vN, oldest is v1) and when it was made.
   const [id, setId] = useState(startId);
   const cur = versions.find((v) => v.id === id) ?? versions[versions.length - 1];
@@ -235,6 +235,26 @@ export function WidgetCard({ id, taskId, title, html, folded, aspect, at, versio
         )}
       </div>
       {full && <FullView id={id} taskId={taskId} title={title} versions={all} onClose={() => setFull(false)} />}
+    </div>
+  );
+}
+
+/** A small, still picture of a widget page for the Artifacts tab: the page drawn at 1280 px wide and scaled down
+ *  to the tile. Not clickable inside (the tile opens it full screen). */
+export function WidgetThumb({ id, html }: { id: string; html: string }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [scale, setScale] = useState(0.2);
+  const doc = useMemo(() => widgetDoc(html, `${id}-thumb`, theme()), [html, id]);
+  useEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setScale(el.clientWidth / 1280));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return (
+    <div className="art-thumb-frame" ref={box}>
+      <iframe title="" tabIndex={-1} aria-hidden sandbox="allow-scripts" srcDoc={doc} referrerPolicy="no-referrer" loading="lazy" style={{ width: 1280, height: 800, transform: `scale(${scale})` }} />
     </div>
   );
 }
