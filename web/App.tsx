@@ -33,6 +33,7 @@ import { VOICE_SETTING } from "./Voice.tsx";
 import { getCaps, has, setCaps, type Caps, type ServerCaps } from "./caps.ts";
 import { canNotify, newInNeedsInput, notifyNew, notifyTeammate } from "./notify.ts";
 import { chime, SOUND_OFF_KEY } from "./sound.ts";
+import { SoundPick } from "./SoundPick.tsx";
 import { agentCommandAllowed, agentTarget, openOnRaise } from "./stayput.ts";
 import { clearShown, ensureWebPush, onWebPushOpen } from "./webpush.ts";
 import { NEW_TASK_FOCUS, NewSession, newTaskId, openRepeat, type NewTask } from "./NewSession.tsx";
@@ -1347,7 +1348,7 @@ export function App() {
     setSoundOn(on);
     store.set(SOUND_OFF_KEY, on ? "0" : "1");
     if (on) chime();
-    say(on ? "A chime plays when a task needs you." : "No sound when a task needs you.");
+    say(on ? "A sound plays when a task needs you." : "No sound when a task needs you.");
   }, [flash]);
 
   const toggleKeyHints = useCallback(() => {
@@ -3645,7 +3646,7 @@ export function App() {
         id: "needs-you-sound",
         label: soundOn ? "Sound when a task needs you: off" : "Sound when a task needs you: on",
         group: "Taskdesk",
-        hint: "A short chime when a task lands in Needs you",
+        hint: "A sound when a task lands in Needs you; pick it in Settings › Behavior",
         run: toggleSound,
       },
       {
@@ -4721,7 +4722,8 @@ export function App() {
             <SetTitle title="Behavior" />
             <SetGroup>
               {inElectron && <SetSwitch label="Bring Taskdesk to the front when a task needs you" tip="On a question, Done or an error, and it opens that task; nothing happens while Taskdesk is in front" on={bringToFront} onChange={toggleBringToFront} />}
-              <SetSwitch label="Sound when a task needs you" tip="A short chime on a question, Done or an error; this device" on={soundOn} onChange={toggleSound} />
+              <SetSwitch label="Sound when a task needs you" tip="On a question, Done or an error; pick the sound below or add your own; this device" on={soundOn} onChange={toggleSound} />
+              {soundOn && <SoundPick flash={flash} />}
               <SetSwitch label="Open the next task after Archive or a reminder" tip="After Archive, a merge or a reminder the task in Needs you that waits longest opens; a task that goes on stays open; this device" on={autoNext} onChange={toggleAutoNext} />
               <SetSwitch label="Shortcut hints" tip="After a click on a main action (Archive, Later, the mic, …) its key shows for a moment; rarely, and no more once you use the key; this device" on={keyHints} onChange={toggleKeyHints} />
               <SetSwitch label="Voice input" tip="The mic and ⌃⌥R (voice messages), hold fn in the desktop app (dictation), the phone's mic; off when you dictate with another tool; all your devices" on={voiceOn} onChange={toggleVoice} />
