@@ -4722,7 +4722,7 @@ export function App() {
             <SetTitle title="Behavior" />
             <SetGroup>
               {inElectron && <SetSwitch label="Bring Taskdesk to the front when a task needs you" tip="On a question, Done or an error, and it opens that task; nothing happens while Taskdesk is in front" on={bringToFront} onChange={toggleBringToFront} />}
-              <SetSwitch label="Sound when a task needs you" tip="On a question, Done or an error; pick the sound below or add your own; this device" on={soundOn} onChange={toggleSound} />
+              <SetSwitch label="Sound when a task needs you" tip="On a question, Done or an error; pick the sound below or add one for everyone here; this device" on={soundOn} onChange={toggleSound} />
               {soundOn && <SoundPick flash={flash} />}
               <SetSwitch label="Open the next task after Archive or a reminder" tip="After Archive, a merge or a reminder the task in Needs you that waits longest opens; a task that goes on stays open; this device" on={autoNext} onChange={toggleAutoNext} />
               <SetSwitch label="Shortcut hints" tip="After a click on a main action (Archive, Later, the mic, …) its key shows for a moment; rarely, and no more once you use the key; this device" on={keyHints} onChange={toggleKeyHints} />

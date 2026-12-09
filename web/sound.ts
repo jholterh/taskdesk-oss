@@ -1,17 +1,16 @@
 // The sound when a task newly lands in Needs you (Settings › Behavior › "Sound when a task needs you", this device, on
-// by default). Built-in sounds are made with Web Audio (no sound files in the repo); the person can add their own
-// (any audio file the browser can decode, kept in this device's local storage). The desktop app may play any time
-// (Electron needs no click first); a browser only after the person clicked or typed in the page once, so the context
-// is made, or resumed, at the first gesture.
+// by default). Built-in sounds are made with Web Audio (no sound files in the repo); shared sounds are audio files
+// anyone on this Taskdesk added once (server/sounds.ts), so everyone here can pick them. Which sound plays is this
+// device's choice. The desktop app may play any time (Electron needs no click first); a browser only after the person
+// clicked or typed in the page once, so the context is made, or resumed, at the first gesture.
+import { plainApi, type SharedSound } from "./api.ts";
 
 export const SOUND_OFF_KEY = "needsYouSoundOff";
 const PICK_KEY = "needsYouSound";
-const OWN_KEY = "needsYouSounds";
-/** Largest own sound file (bytes): local storage holds a few MB per site, the sound goes in as base64. */
+/** Largest shared sound file (bytes), as the server allows (server/sounds.ts). */
 export const OWN_MAX = 1_000_000;
 
-export type OwnSound = { id: string; name: string; data: string };
-export type SoundChoice = { id: string; name: string; own: boolean };
+export type SoundChoice = { id: string; name: string; own: boolean; mine?: boolean; removable?: boolean };
 
 type Tone = { freq: number; at: number; dur: number; type?: OscillatorType; to?: number; vol?: number };
 
@@ -95,76 +94,56 @@ function storage(): Storage | null {
   }
 }
 
-/** The person's own sounds on this device. */
-export function ownSounds(): OwnSound[] {
+let shared: SharedSound[] = [];
+
+/** Load the shared sounds of this Taskdesk (Settings shows them; the picked one plays from the server). */
+export async function loadSharedSounds(): Promise<SharedSound[]> {
   try {
-    const list = JSON.parse(storage()?.getItem(OWN_KEY) ?? "[]");
-    return Array.isArray(list) ? list.filter((s) => s && typeof s.id === "string" && typeof s.data === "string") : [];
+    shared = await plainApi.sounds();
   } catch {
-    return [];
+    // an older service without shared sounds: only the built-ins
   }
+  return shared;
 }
 
-/** Every sound to pick from: the built-ins, then the person's own. */
+/** Every sound to pick from: the built-ins, then the shared ones. */
 export function soundChoices(): SoundChoice[] {
-  return [...BUILTIN.map((b) => ({ id: b.id, name: b.name, own: false })), ...ownSounds().map((s) => ({ id: s.id, name: s.name, own: true }))];
+  return [...BUILTIN.map((b) => ({ id: b.id, name: b.name, own: false })), ...shared.map((s) => ({ id: s.id, name: s.name, own: true, mine: s.mine, removable: s.removable }))];
 }
 
-/** The picked sound (a built-in or an own one that still exists), else the chime. */
+/** The picked sound: a built-in, or a shared one (its list may not be loaded yet); else the chime. */
 export function pickedSound(): string {
   const id = storage()?.getItem(PICK_KEY) ?? "";
-  return soundChoices().some((c) => c.id === id) ? id : "chime";
+  return BUILTIN.some((b) => b.id === id) || /^s-[a-z0-9]+$/.test(id) ? id : "chime";
 }
 
 export function pickSound(id: string) {
   storage()?.setItem(PICK_KEY, id);
 }
 
-/** A file name as a sound's name: without its extension, dashes and underscores as spaces. */
-export function soundName(file: string): string {
-  const base = file.replace(/\.[a-z0-9]{1,5}$/i, "").replace(/[-_]+/g, " ").trim();
-  return (base || "My sound").slice(0, 40);
-}
-
-/** Add an own sound from a file; it becomes the picked one. Throws with a reason the person can read. */
-export async function addOwnSound(file: File): Promise<OwnSound> {
+/** Share a sound file with everyone on this Taskdesk; it becomes this device's pick. Throws with a reason to show. */
+export async function addOwnSound(file: File): Promise<SharedSound> {
   if (file.size > OWN_MAX) throw new Error(`That file is ${Math.round(file.size / 1000)} KB; a sound can be at most ${OWN_MAX / 1000} KB.`);
-  const data = await new Promise<string>((ok, fail) => {
-    const r = new FileReader();
-    r.onload = () => ok(String(r.result));
-    r.onerror = () => fail(new Error("Could not read that file."));
-    r.readAsDataURL(file);
-  });
   // Only what this browser can play.
   const c = context();
   if (c) {
     try {
-      await c.decodeAudioData(dataBytes(data));
+      await c.decodeAudioData(await file.arrayBuffer());
     } catch {
       throw new Error("That file is not a sound this app can play (try MP3, WAV or M4A).");
     }
   }
-  const sound: OwnSound = { id: `own-${Date.now().toString(36)}`, name: soundName(file.name), data };
-  try {
-    storage()?.setItem(OWN_KEY, JSON.stringify([...ownSounds(), sound]));
-  } catch {
-    throw new Error("No room for another sound on this device: remove one of your sounds first.");
-  }
+  const sound = await plainApi.addSound(file);
+  shared = [...shared, sound];
   pickSound(sound.id);
   return sound;
 }
 
-export function removeOwnSound(id: string) {
-  storage()?.setItem(OWN_KEY, JSON.stringify(ownSounds().filter((s) => s.id !== id)));
+export async function removeOwnSound(id: string) {
+  await plainApi.removeSound(id);
+  shared = shared.filter((s) => s.id !== id);
   buffers.delete(id);
   if (storage()?.getItem(PICK_KEY) === id) pickSound("chime");
-}
-
-function dataBytes(dataUrl: string): ArrayBuffer {
-  const bin = atob(dataUrl.slice(dataUrl.indexOf(",") + 1));
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes.buffer;
 }
 
 const buffers = new Map<string, Promise<AudioBuffer>>();
@@ -193,11 +172,9 @@ export function playSound(id: string) {
   if (!c) return;
   const b = BUILTIN.find((x) => x.id === id);
   if (b) return playTones(c, b.tones);
-  const own = ownSounds().find((s) => s.id === id);
-  if (!own) return playTones(c, BUILTIN[0].tones);
   let buf = buffers.get(id);
   if (!buf) {
-    buf = c.decodeAudioData(dataBytes(own.data));
+    buf = plainApi.soundBytes(id).then((bytes) => c.decodeAudioData(bytes));
     buffers.set(id, buf);
   }
   void buf.then(
@@ -207,7 +184,11 @@ export function playSound(id: string) {
       src.connect(c.destination);
       src.start();
     },
-    () => buffers.delete(id),
+    // Gone (removed by its owner) or unreadable: the chime instead, and try again next time.
+    () => {
+      buffers.delete(id);
+      playTones(c, BUILTIN[0].tones);
+    },
   );
 }
 
