@@ -283,8 +283,12 @@ function DockPages({ ask, cmds, onRunCmd, onSend }: { ask: AskEv; cmds: number; 
   // From the newest state: two quick picks in a row must both count.
   const choose = (i: number) => {
     setStates((all) => all.map((x, k) => (k === at ? pickOn(page, x, i) : x)));
-    if (i < 0) requestAnimationFrame(() => otherRef.current?.focus());
   };
+  // The text field exists only once Other is on: focus it then (a picked-again Other, a page change or the 1-9 key too).
+  const otherOn = st.other !== null;
+  useEffect(() => {
+    if (otherOn) otherRef.current?.focus();
+  }, [otherOn, at]);
   const go = (dir: number) => setAt((a) => Math.min(pages.length - 1, Math.max(0, a + dir)));
   // Submit sends once: a second ⌘↵ or click while the card is still on screen must not send the answers again.
   const [sent, setSent] = useState(false);
