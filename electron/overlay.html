@@ -25,6 +25,7 @@
 </head>
 <body>
 <div class="wrap"><div class="pill" id="pill"><div class="bars" id="bars"></div><div class="text hint" id="text"><span>Listening…</span></div><span class="mode" id="mode" hidden>fn to stop · esc</span></div></div>
+<script src="micpick.cjs"></script>
 <script>
 const RATE = 16000;
 const pill = document.getElementById('pill');
@@ -77,10 +78,7 @@ let goodDevice = null;
 const SILENT_MS = 1200;
 let heard = 0;
 async function nextDevice(tried) {
-  const all = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId);
-  const seen = new Set(tried);
-  const real = all.filter((d) => d.deviceId !== 'default' && d.deviceId !== 'communications');
-  return real.find((d) => !seen.has(d.deviceId)) || null;
+  return micpick.nextDevice(await navigator.mediaDevices.enumerateDevices(), tried);
 }
 async function startMic(deviceId, tried = []) {
   const run = ++micRun;
