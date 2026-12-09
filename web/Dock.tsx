@@ -289,13 +289,25 @@ function DockPages({ ask, cmds, onRunCmd, onSend }: { ask: AskEv; cmds: number; 
   useEffect(() => {
     if (otherOn) otherRef.current?.focus();
   }, [otherOn, at]);
-  // Long answers wrap and the box grows with them (up to a limit, then it scrolls).
+  // Long answers wrap and the box grows with them (up to a limit, then it scrolls); it fits again when its width changes.
   const otherText = st.other ?? "";
   useEffect(() => {
     const el = otherRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${el.scrollHeight}px`;
+    const fit = () => {
+      if (!el.offsetWidth) return;
+      el.style.height = "auto";
+      el.style.height = `${el.scrollHeight}px`;
+    };
+    fit();
+    let w = el.offsetWidth;
+    const ro = new ResizeObserver(() => {
+      if (el.offsetWidth === w) return;
+      w = el.offsetWidth;
+      fit();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [otherText, otherOn, at]);
   const go = (dir: number) => setAt((a) => Math.min(pages.length - 1, Math.max(0, a + dir)));
   // Submit sends once: a second ⌘↵ or click while the card is still on screen must not send the answers again.
