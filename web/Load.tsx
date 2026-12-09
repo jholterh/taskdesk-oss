@@ -126,6 +126,7 @@ export function LoadPage({ server }: { server: boolean }) {
   return (
     <>
       <SetTitle title={tr("Load")} sub={server ? tr("Is this server big enough for its agents?") : tr("Is this computer big enough for its agents?")}>
+        {/* design-lint: allow the same segmented day switch as Settings › Usage (.seg), no shared part for it yet */}
         <span className="seg">
           {DAYS.map((d) => (
             // design-lint: allow the same segmented day switch as Settings › Usage (.seg)
