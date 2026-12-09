@@ -3850,8 +3850,8 @@ a.ib-at:hover { text-decoration: underline; }
 .set-row.sound-row { align-items: flex-start; padding-top: 10px; padding-bottom: 10px; }
 .sound-row .set-label { padding-top: 4px; flex: none; }
 .sound-pick { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; flex: 1; min-width: 0; }
-.sound-chip { display: inline-flex; align-items: center; height: 28px; border-radius: 14px; background: var(--surface-hover); color: var(--ink-muted); font-size: var(--fs-sm); max-width: 220px; }
-.sound-chip > button, button.sound-chip { display: inline-flex; align-items: center; gap: 5px; height: 100%; padding: 0 11px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; border-radius: 14px; min-width: 0; }
+.sound-chip { display: inline-flex; align-items: center; height: 28px; border-radius: var(--radius-md); background: var(--surface-hover); color: var(--ink-muted); font-size: var(--fs-sm); max-width: 220px; }
+.sound-chip > button, button.sound-chip { display: inline-flex; align-items: center; gap: 5px; height: 100%; padding: 0 11px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; border-radius: var(--radius-md); min-width: 0; }
 button.sound-chip { padding: 0 11px; }
 .sound-chip:hover { color: var(--ink); background: var(--surface-strong); }
 .sound-chip.on { background: var(--ink); color: var(--surface); }
