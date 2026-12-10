@@ -863,7 +863,7 @@ function ClosingRow({ cw }: { cw: string }) {
 export const USE_MAC: [UseMac, string, string][] = [
   ["off", "Off", "New tasks always start on this server"], // i18n-ignore: translated at render
   // i18n-ignore: translated at render
-  ["busy", "When the server is busy", "A new task or a message to an idle task goes to your computer while the server is busy (CPU over 80 % for 5 min, under 20 % of its memory free) and your computer has room (its CPU and memory under 80 %, fewer than 3 tasks there)"],
+  ["busy", "When the server is busy", "A new task or a message to an idle task goes to your computer while the server is busy (CPU over 80 % for 5 min, under 20 % of its memory free) and your computer has room (its CPU and memory under 80 %, fewer tasks there than your limit)"],
   // i18n-ignore: translated at render
   ["prefer", "Prefer my computer", "New tasks and messages to idle tasks go to your computer whenever it has room"],
 ];
@@ -872,8 +872,12 @@ export const USE_MAC: [UseMac, string, string][] = [
 function UseMacRow({ cw }: { cw: string }) {
   const tr = useT();
   const [mode, setMode] = useState<UseMac | null>(null);
+  const [max, setMax] = useState(MAC_TASKS.default);
   useEffect(() => {
-    void api.settings().then((v) => setMode(v.useMac ?? "off")).catch(() => setMode("off"));
+    void api
+      .settings()
+      .then((v) => (setMode(v.useMac ?? "off"), setMax(v.macTasks ?? MAC_TASKS.default)))
+      .catch(() => setMode("off"));
   }, []);
   const modeRef = useRef(mode);
   modeRef.current = mode;
@@ -897,14 +901,59 @@ function UseMacRow({ cw }: { cw: string }) {
     window.addEventListener("keydown", on);
     return () => window.removeEventListener("keydown", on);
   }, [mode, pick]);
+  const maxRef = useRef(max);
+  maxRef.current = max;
+  const step = useCallback((by: number) => {
+    const was = maxRef.current;
+    const n = Math.min(MAC_TASKS.max, Math.max(MAC_TASKS.min, was + by));
+    if (n === was) return;
+    record(t("Tasks on my computer at once: {n}", { n }), () => {
+      setMax(was);
+      return api.saveSettings({ macTasks: was });
+    });
+    setMax(n);
+    void api.saveSettings({ macTasks: n }).catch(() => {});
+  }, []);
+  useEffect(() => {
+    const on = (e: KeyboardEvent) => {
+      if (keyAway() || e.metaKey || e.ctrlKey || e.altKey || isTyping(e) || !mode || mode === "off") return;
+      const by = e.key === "-" ? -1 : e.key === "+" || e.key === "=" ? 1 : 0;
+      if (!by) return;
+      e.preventDefault();
+      step(by);
+    };
+    window.addEventListener("keydown", on);
+    return () => window.removeEventListener("keydown", on);
+  }, [mode, step]);
   const hint = USE_MAC.find(([m]) => m === mode)?.[2];
   const tip = hint ? tr(hint) : "";
   return (
-    <div className="mrow set-row" data-tip={tr("{tip}. Bots, workflows, browser work and folders with work that is not pushed stay on this server · U", { tip })}>
-      <span className="set-label">
-        {tr("Use my {cw} for tasks", { cw: tr(cw) })} <Kbd>U</Kbd>
-      </span>
-      <Segmented as="span" label={tr("Use my {cw} for tasks", { cw: tr(cw) })} value={mode ?? "off"} options={USE_MAC.map(([m, label]) => ({ value: m, label: tr(label) }))} onChange={pick} />
-    </div>
+    <>
+      <div className="mrow set-row" data-tip={tr("{tip}. Bots, workflows, browser work and folders with work that is not pushed stay on this server · U", { tip })}>
+        <span className="set-label">
+          {tr("Use my {cw} for tasks", { cw: tr(cw) })} <Kbd>U</Kbd>
+        </span>
+        <Segmented as="span" label={tr("Use my {cw} for tasks", { cw: tr(cw) })} value={mode ?? "off"} options={USE_MAC.map(([m, label]) => ({ value: m, label: tr(label) }))} onChange={pick} />
+      </div>
+      {mode && mode !== "off" && (
+        <div className="mrow set-row" data-tip={tr("When this many of your tasks work on your {cw}, new ones stay on this server or wait for room. Its CPU and memory are checked too · − +", { cw: tr(cw) })}>
+          <span className="set-label">
+            {tr("Tasks on my {cw} at once", { cw: tr(cw) })} <Kbd>−</Kbd> <Kbd>+</Kbd>
+          </span>
+          <span className="mac-tasks-step">
+            <IconButton label={tr("Fewer")} tip={tr("Fewer · −")} onClick={() => step(-1)} disabled={max <= MAC_TASKS.min}>
+              −
+            </IconButton>
+            <b aria-live="polite">{max}</b>
+            <IconButton label={tr("More")} tip={tr("More · +")} onClick={() => step(1)} disabled={max >= MAC_TASKS.max}>
+              +
+            </IconButton>
+          </span>
+        </div>
+      )}
+    </>
   );
 }
+
+/** How many of a person's tasks may work on their computer at once (server/settings.ts `MAC_TASKS`). */
+export const MAC_TASKS = { default: 3, min: 1, max: 10 };

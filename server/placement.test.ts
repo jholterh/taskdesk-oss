@@ -2,6 +2,7 @@
 // room, which tasks stay on the server, and the decision per setting.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { macTasksOf } from './settings.ts';
 import { busyReason, cpuOver, serverMemLimit, decide, macCpu, macRoom, parseFolder, readPsi, readStat, serverNeed, waitText, type Folder } from './placement.ts';
 
 const load = (o: Partial<Parameters<typeof busyReason>[0]> = {}) => ({ cpus: 8, cpuPct5: 30, memAvailableMb: 12_000, memTotalMb: 32_768, psiFull60: 0, ...o });
@@ -51,11 +52,30 @@ test('room on the computer: online, 8 GB free (total unknown), fewer than 3 task
   assert.equal(macRoom(m), null);
   assert.match(macRoom({ ...m, online: false })!, /offline/);
   assert.match(macRoom({ ...m, memAvailableMb: 4096 })!, /only 4\.0 GB/);
-  assert.match(macRoom({ ...m, tasks: 3 })!, /3 tasks already work/);
+  assert.match(macRoom({ ...m, tasks: 3 })!, /3 of 3 tasks already work/);
   assert.match(macRoom({ ...m, canSpawn: false })!, /cannot run tasks/);
   assert.match(macRoom({ ...m, paired: false })!, /no computer/);
   assert.match(macRoom({ ...m, online: false, canSpawn: false })!, /offline/);
   assert.equal(macRoom({ ...m, memAvailableMb: undefined }), null, 'no stats yet: counts as room');
+});
+
+test("room on the computer: the person's own task limit (macTasks)", () => {
+  const m = { paired: true, online: true, canSpawn: true, memAvailableMb: 20_000, tasks: 3 };
+  assert.equal(macRoom({ ...m, maxTasks: 6 }), null, '3 of 6: room');
+  assert.match(macRoom({ ...m, tasks: 6, maxTasks: 6 })!, /6 of 6 tasks already work/);
+  assert.match(macRoom({ ...m, tasks: 1, maxTasks: 1 })!, /1 of 1 tasks/);
+  // CPU and memory still win over a high limit.
+  assert.match(macRoom({ ...m, maxTasks: 10, cpuPct: 90 })!, /CPU is 90 % busy/);
+});
+
+test('macTasksOf: a whole number from 1 to 10, else 3', () => {
+  assert.equal(macTasksOf(undefined), 3);
+  assert.equal(macTasksOf(1), 1);
+  assert.equal(macTasksOf(10), 10);
+  assert.equal(macTasksOf(0), 3);
+  assert.equal(macTasksOf(11), 3);
+  assert.equal(macTasksOf(2.5), 3);
+  assert.equal(macTasksOf('5'), 3);
 });
 
 test('room on the computer: up to 80 % CPU and 80 % memory in use, so the person can still use it', () => {

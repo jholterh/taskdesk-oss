@@ -99,6 +99,21 @@ test('When the server is busy: the turn goes to the computer, with an activity r
   runner.stop(t.id);
 });
 
+test("the person's task limit on the computer (macTasks): full at 1, room again at 2", async () => {
+  asPerson('ann', () => saveSettings({ macTasks: 1 }));
+  const there = newTask('Already working there');
+  store.updateTask(there.id, { place: 'my-mac', busy: true });
+  const t = newTask();
+  await say(t.id, t.prompt);
+  assert.match(store.getTask(t.id)!.placeWait!.reason, /1 of 1 tasks already work on your computer/);
+  asPerson('ann', () => saveSettings({ macTasks: 2 }));
+  await runner.retryPlaceWaits();
+  await until(() => store.getTask(t.id)?.place === 'my-mac', 'started on the computer');
+  runner.stop(t.id);
+  store.updateTask(there.id, { busy: false, status: 'archived' });
+  asPerson('ann', () => saveSettings({ macTasks: 3 }));
+});
+
 test('a message while the placement is decided goes along with that turn, never a second turn', async () => {
   const folder = placement.placementDeps.folder;
   const waiting: (() => void)[] = [];
