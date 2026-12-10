@@ -81,6 +81,9 @@ let micRun = 0;
 // A silent default input (a USB receiver whose transmitter is off, a muted headset) must not mean silence:
 // after SILENT_MS without any sound the next input is tried, and the one that hears stays.
 let goodDevice = null;
+let goodLabel = null;
+// View › Dictation › Prefer Built-in Microphone (on by default).
+let builtIn = true;
 const SILENT_MS = 1200;
 let heard = 0;
 async function nextDevice(tried) {
@@ -93,8 +96,17 @@ async function startMic(deviceId, tried = []) {
   let myStream, myCtx;
   const stale = () => run !== micRun;
   try {
-    myStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...(deviceId ? { deviceId: { exact: deviceId } } : goodDevice ? { deviceId: { ideal: goodDevice } } : {}) } });
-    const usedId = myStream.getAudioTracks()[0]?.getSettings().deviceId;
+    // Not the AirPods (or another Bluetooth headset) when the computer has a wired microphone: see micpick.cjs.
+    if (!deviceId && builtIn) {
+      const pick = micpick.preferredDevice(await navigator.mediaDevices.enumerateDevices().catch(() => []));
+      if (stale()) return;
+      if (pick) deviceId = pick.deviceId;
+    }
+    const remembered = goodDevice && !(builtIn && micpick.wireless(goodLabel)) ? { deviceId: { ideal: goodDevice } } : {};
+    myStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...(deviceId ? { deviceId: { exact: deviceId } } : remembered) } });
+    const track = myStream.getAudioTracks()[0];
+    const usedId = track?.getSettings().deviceId;
+    const usedLabel = track?.label || '';
     if (stale()) return myStream.getTracks().forEach((t) => t.stop());
     myCtx = new AudioContext({ sampleRate: RATE });
     await myCtx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })));
@@ -110,7 +122,7 @@ async function startMic(deviceId, tried = []) {
         return;
       }
       heard = Math.max(heard, e.data.peak);
-      if (heard > 0.002 && usedId) goodDevice = usedId;
+      if (heard > 0.002 && usedId) { goodDevice = usedId; goodLabel = { label: usedLabel }; }
       dict.audio(e.data.pcm, e.data.peak);
       meter(e.data.peak);
     };
@@ -136,7 +148,8 @@ function closeMic(m = { stream, ctx, src, node }) {
   if (m.ctx === ctx) ctx = stream = node = src = null;
 }
 
-dict.on('dict:start', ({ mode }) => {
+dict.on('dict:start', ({ mode, builtIn: b }) => {
+  builtIn = b !== false;
   pill.className = 'pill on';
   modeEl.hidden = mode !== 'free';
   if (!running) {
