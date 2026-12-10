@@ -46,3 +46,20 @@ test('a wired default, or no labels yet: the default stays', () => {
   assert.equal(preferredDevice([dev('default'), dev('a'), dev('b')]), null);
   assert.equal(preferredDevice([]), null);
 });
+
+test('the menu lists the real inputs by name; a picked one is found by name', () => {
+  const { inputLabels, chosenDevice } = require('./micpick.cjs');
+  const mac = [
+    dev('default', 'audioinput', 'Default - AirPods Pro (Bluetooth)'),
+    dev('air', 'audioinput', 'AirPods Pro (Bluetooth)'),
+    dev('mbp', 'audioinput', 'MacBook Pro Microphone (Built-in)'),
+    dev('mbp2', 'audioinput', 'MacBook Pro Microphone (Built-in)'),
+    dev('x', 'audioinput', ''),
+    dev('spk', 'audiooutput', 'MacBook Pro Speakers (Built-in)'),
+  ];
+  assert.deepEqual(inputLabels(mac), ['AirPods Pro (Bluetooth)', 'MacBook Pro Microphone (Built-in)']);
+  assert.equal(chosenDevice(mac, 'AirPods Pro (Bluetooth)').deviceId, 'air');
+  assert.equal(chosenDevice(mac, 'Yeti Stereo Microphone'), null);
+  assert.equal(chosenDevice(mac, ''), null);
+  assert.equal(chosenDevice(mac, 'Default - AirPods Pro (Bluetooth)'), null);
+});

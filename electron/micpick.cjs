@@ -32,5 +32,20 @@
   /** Whether an input is a Bluetooth headset (its label). */
   const wireless = (d) => !!d && WIRELESS.test(d.label || '');
 
-  return { nextDevice, preferredDevice, wireless };
+  /** The real inputs' names for View › Dictation › Microphone (no system aliases, no empty labels, no repeats). */
+  function inputLabels(devices) {
+    const out = [];
+    for (const d of devices)
+      if (d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications' && d.label && !out.includes(d.label)) out.push(d.label);
+    return out;
+  }
+
+  /** The input the person picked by name (device ids change between runs and computers, names do not); null when it
+   *  is not connected now, then the automatic choice. */
+  function chosenDevice(devices, label) {
+    if (!label) return null;
+    return devices.find((d) => d.kind === 'audioinput' && d.deviceId && d.deviceId !== 'default' && d.deviceId !== 'communications' && d.label === label) || null;
+  }
+
+  return { nextDevice, preferredDevice, wireless, inputLabels, chosenDevice };
 });

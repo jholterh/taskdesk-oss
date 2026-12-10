@@ -309,7 +309,7 @@ function setup({ serviceUrl, serviceHeaders = () => ({}), getMainWindow, helperP
     rec = { id: `${Date.now()}-${++recNo}`, mode, downAt: mode === 'hold' && key.held ? key.downAt : Date.now(), chunks: [], peaks: [], samples: 0, peak: 0, target, busy: false, sentChunks: 0, sentAt: 0, pieces: [], cutChunk: 0, text: '', ended: false };
     rec.timer = setInterval(() => rec && tick(rec), TICK_MS);
     place();
-    send('dict:start', { mode, builtIn: config.builtIn !== false });
+    send('dict:start', { mode, mic: micChoice() });
     const r = rec;
     // In Taskdesk the text box itself shows the live text; the bar is for other apps.
     if (target === 'taskdesk')
@@ -556,6 +556,15 @@ function setup({ serviceUrl, serviceHeaders = () => ({}), getMainWindow, helperP
       for (const r of [rec]) r?.onEnded?.();
     }
   });
+  // The inputs the overlay sees, for View › Dictation › Microphone.
+  let mics = [];
+  ipcMain.on('dict:devices', (e, labels) => {
+    if (!overlay || e.sender !== overlay.webContents || !Array.isArray(labels)) return;
+    const next = labels.filter((l) => typeof l === 'string' && l).slice(0, 20);
+    if (next.join('\n') === mics.join('\n')) return;
+    mics = next;
+    onChange();
+  });
   ipcMain.on('dict:mic-error', (e, message) => {
     if (overlay && e.sender === overlay.webContents) {
       log('mic error', message);
@@ -637,6 +646,23 @@ function setup({ serviceUrl, serviceHeaders = () => ({}), getMainWindow, helperP
     });
   }
 
+  /** Which input dictation records from: 'auto', 'system' or an input's name. `builtIn: false` is the switch of
+   *  the first version (Prefer Built-in Microphone off), the same as 'system'. */
+  const micChoice = () => (typeof config.mic === 'string' && config.mic ? config.mic : config.builtIn === false ? 'system' : 'auto');
+  /** View › Dictation › Microphone: automatic, the system's default, or one input by name. */
+  const micMenu = () => {
+    const now = micChoice();
+    const named = now !== 'auto' && now !== 'system' && !mics.includes(now) ? [{ label: `${now} ${L('(not connected)')}`, type: 'radio', checked: true, click: () => saveConfig({ mic: now }) }] : [];
+    return [
+      { type: 'separator' },
+      { label: L('Microphone'), enabled: false },
+      { label: L('Automatic (built-in, not AirPods)'), type: 'radio', checked: now === 'auto', click: () => saveConfig({ mic: 'auto', builtIn: true }) },
+      { label: L('System Default'), type: 'radio', checked: now === 'system', click: () => saveConfig({ mic: 'system' }) },
+      ...mics.map((m) => ({ label: m, type: 'radio', checked: now === m, click: () => saveConfig({ mic: m }) })),
+      ...named,
+    ];
+  };
+
   /** View › Dictation on the Mac: fn, the extra key and AI clean-up. */
   const macKeys = () => [
     { type: 'separator' },
@@ -653,7 +679,7 @@ function setup({ serviceUrl, serviceHeaders = () => ({}), getMainWindow, helperP
     { label: L('Set Key… (press it)'), click: learn },
     { type: 'separator' },
     { label: L('AI Clean-up'), type: 'checkbox', checked: !!config.cleanup, click: (item) => saveConfig({ cleanup: item.checked }) },
-    { label: L('Prefer Built-in Microphone (not AirPods)'), type: 'checkbox', checked: config.builtIn !== false, click: (item) => saveConfig({ builtIn: item.checked }) },
+    ...micMenu(),
   ];
 
   if (process.platform === 'darwin') startHelper();
@@ -693,7 +719,7 @@ function setup({ serviceUrl, serviceHeaders = () => ({}), getMainWindow, helperP
       { label: L('Start / Stop Dictation'), accelerator: 'Ctrl+Alt+D', click: () => (rec ? stop() : start('free')) },
       // fn and the extra key come from the Mac's helper (taskdesk-fn); elsewhere the shortcut above works in every app
       // (Windows pastes the text there, Linux leaves it on the clipboard).
-      ...(process.platform !== 'darwin' ? [{ type: 'separator' }, { label: L('AI Clean-up'), type: 'checkbox', checked: !!config.cleanup, click: (item) => saveConfig({ cleanup: item.checked }) }, { label: L('Prefer Built-in Microphone (not AirPods)'), type: 'checkbox', checked: config.builtIn !== false, click: (item) => saveConfig({ builtIn: item.checked }) }] : macKeys()),
+      ...(process.platform !== 'darwin' ? [{ type: 'separator' }, { label: L('AI Clean-up'), type: 'checkbox', checked: !!config.cleanup, click: (item) => saveConfig({ cleanup: item.checked }) }, ...micMenu()] : macKeys()),
     ],
     quit: () => {
       helper?.kill();

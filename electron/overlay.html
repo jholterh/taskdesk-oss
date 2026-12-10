@@ -82,8 +82,15 @@ let micRun = 0;
 // after SILENT_MS without any sound the next input is tried, and the one that hears stays.
 let goodDevice = null;
 let goodLabel = null;
-// View › Dictation › Prefer Built-in Microphone (on by default).
-let builtIn = true;
+// View › Dictation › Microphone: 'auto' (the built-in one instead of a Bluetooth headset, the default), 'system'
+// (the system's default input) or the name of one input.
+let mic = 'auto';
+// The inputs' names go to the menu: now and whenever one comes or goes.
+async function reportDevices() {
+  try { dict.devices(micpick.inputLabels(await navigator.mediaDevices.enumerateDevices())); } catch {}
+}
+navigator.mediaDevices.addEventListener('devicechange', reportDevices);
+reportDevices();
 const SILENT_MS = 1200;
 let heard = 0;
 async function nextDevice(tried) {
@@ -96,13 +103,16 @@ async function startMic(deviceId, tried = []) {
   let myStream, myCtx;
   const stale = () => run !== micRun;
   try {
-    // Not the AirPods (or another Bluetooth headset) when the computer has a wired microphone: see micpick.cjs.
-    if (!deviceId && builtIn) {
-      const pick = micpick.preferredDevice(await navigator.mediaDevices.enumerateDevices().catch(() => []));
+    // The input picked in the menu; else not the AirPods (or another Bluetooth headset) when the computer has a wired
+    // microphone: see micpick.cjs.
+    if (!deviceId && mic !== 'system') {
+      const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
       if (stale()) return;
+      dict.devices(micpick.inputLabels(devices));
+      const pick = micpick.chosenDevice(devices, mic !== 'auto' && mic) || micpick.preferredDevice(devices);
       if (pick) deviceId = pick.deviceId;
     }
-    const remembered = goodDevice && !(builtIn && micpick.wireless(goodLabel)) ? { deviceId: { ideal: goodDevice } } : {};
+    const remembered = goodDevice && !(mic !== 'system' && micpick.wireless(goodLabel)) ? { deviceId: { ideal: goodDevice } } : {};
     myStream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...(deviceId ? { deviceId: { exact: deviceId } } : remembered) } });
     const track = myStream.getAudioTracks()[0];
     const usedId = track?.getSettings().deviceId;
@@ -148,8 +158,8 @@ function closeMic(m = { stream, ctx, src, node }) {
   if (m.ctx === ctx) ctx = stream = node = src = null;
 }
 
-dict.on('dict:start', ({ mode, builtIn: b }) => {
-  builtIn = b !== false;
+dict.on('dict:start', ({ mode, mic: m }) => {
+  mic = typeof m === 'string' && m ? m : 'auto';
   pill.className = 'pill on';
   modeEl.hidden = mode !== 'free';
   if (!running) {
