@@ -116,7 +116,9 @@ export function register(router: Router) {
         // How many tasks may work on the person's computer at once (placement.ts) is each person's own too.
         if (body.macTasks !== undefined && Object.keys(body).length === 1) {
           const n = body.macTasks;
-          if (typeof n !== 'number' || !Number.isInteger(n) || n < MAC_TASKS.min || n > MAC_TASKS.max) return json(res, 400, { error: `macTasks must be a whole number from ${MAC_TASKS.min} to ${MAC_TASKS.max}` });
+          if (n !== null && (typeof n !== 'number' || !Number.isInteger(n) || n < MAC_TASKS.min || n > MAC_TASKS.max)) {
+            return json(res, 400, { error: `macTasks must be a whole number from ${MAC_TASKS.min} to ${MAC_TASKS.max}, or null for no limit` });
+          }
           return json(res, 200, saveSettings({ macTasks: n }));
         }
         // Which memory the agents use (memory.ts) is each person's own too; their agents may change it.

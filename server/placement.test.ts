@@ -59,21 +59,31 @@ test('room on the computer: online, 8 GB free (total unknown), fewer than 3 task
   assert.equal(macRoom({ ...m, memAvailableMb: undefined }), null, 'no stats yet: counts as room');
 });
 
-test("room on the computer: the person's own task limit (macTasks)", () => {
+test("room on the computer: the person's own task limit (macTasks) and no limit", () => {
   const m = { paired: true, online: true, canSpawn: true, memAvailableMb: 20_000, tasks: 3 };
   assert.equal(macRoom({ ...m, maxTasks: 6 }), null, '3 of 6: room');
   assert.match(macRoom({ ...m, tasks: 6, maxTasks: 6 })!, /6 of 6 tasks already work/);
   assert.match(macRoom({ ...m, tasks: 1, maxTasks: 1 })!, /1 of 1 tasks/);
+  assert.equal(macRoom({ ...m, tasks: 24, maxTasks: 25 }), null, 'higher limit: 24 of 25 is room');
+  assert.match(macRoom({ ...m, tasks: 25, maxTasks: 25 })!, /25 of 25 tasks already work/);
+  // No task-count limit (null): any number of tasks has room, while CPU and memory guardrails still apply.
+  assert.equal(macRoom({ ...m, tasks: 50, maxTasks: null }), null, 'unlimited: 50 tasks still has room');
+  assert.match(macRoom({ ...m, tasks: 50, maxTasks: null, cpuPct: 90 })!, /CPU is 90 % busy/);
+  assert.match(macRoom({ ...m, tasks: 50, maxTasks: null, memTotalMb: 32_768, memAvailableMb: 4_000 })!, /uses 88 % of its memory/);
+  assert.match(macRoom({ ...m, tasks: 50, maxTasks: null, memAvailableMb: 4_096 })!, /only 4\.0 GB of memory free/);
   // CPU and memory still win over a high limit.
-  assert.match(macRoom({ ...m, maxTasks: 10, cpuPct: 90 })!, /CPU is 90 % busy/);
+  assert.match(macRoom({ ...m, maxTasks: 25, cpuPct: 90 })!, /CPU is 90 % busy/);
 });
 
-test('macTasksOf: a whole number from 1 to 10, else 3', () => {
+test('macTasksOf: a whole number from 1 to 999, null for no limit, else 3', () => {
   assert.equal(macTasksOf(undefined), 3);
+  assert.equal(macTasksOf(null), null);
   assert.equal(macTasksOf(1), 1);
   assert.equal(macTasksOf(10), 10);
+  assert.equal(macTasksOf(25), 25);
+  assert.equal(macTasksOf(999), 999);
   assert.equal(macTasksOf(0), 3);
-  assert.equal(macTasksOf(11), 3);
+  assert.equal(macTasksOf(1000), 3);
   assert.equal(macTasksOf(2.5), 3);
   assert.equal(macTasksOf('5'), 3);
 });

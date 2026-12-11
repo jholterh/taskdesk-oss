@@ -65,9 +65,10 @@ export type GithubStar = 'dismissed' | 'starred' | null;
 export type UseMac = 'off' | 'busy' | 'prefer';
 export const useMacOf = (v: unknown): UseMac => (v === 'busy' || v === 'prefer' ? v : 'off');
 /** macTasks (server mode, placement.ts): how many of the person's tasks may work on their paired computer at once
- *  before new turns stay on the server. 3 by default, 1 to 10. */
-export const MAC_TASKS = { default: 3, min: 1, max: 10 };
-export const macTasksOf = (v: unknown): number => (typeof v === 'number' && Number.isInteger(v) && v >= MAC_TASKS.min && v <= MAC_TASKS.max ? v : MAC_TASKS.default);
+ *  before new turns stay on the server. 3 by default, 1 to 999, or null for no task-count limit (CPU and memory
+ *  checks still apply). */
+export const MAC_TASKS = { default: 3, min: 1, max: 999 };
+export const macTasksOf = (v: unknown): number | null => (v === null ? null : typeof v === 'number' && Number.isInteger(v) && v >= MAC_TASKS.min && v <= MAC_TASKS.max ? v : MAC_TASKS.default);
 
 /** memory: whose memory the agents use (memory.ts, docs/memory.md): Taskdesk's one store for every engine (default),
  *  each engine its own (native), or none (off). Each person's own. */
@@ -117,7 +118,7 @@ export function favoritesOf(v: unknown): Favorite[] {
   return out;
 }
 
-export type Settings = { providerAccountOrder?: Record<string, string[]>; providerEmails?: Record<string, string>; name: string; onboardedAt: number | null; use: { provider: string; model: string } | null; mcp: McpSettings; keepAwake: boolean; awakeServer: boolean; awakeComputerUse: boolean; place: string | null; onlyMine: boolean; macAuto: boolean; sameTask: boolean; quietFyi: boolean; workingChip: boolean; bringToFront: boolean; routeMode: RouteMode; bots: boolean; githubStar: GithubStar; appsBoxClosed: boolean; voice: boolean; bugOffers: boolean; useMac: UseMac; macTasks: number; memory: MemoryMode; careRepair: boolean; careReports: CareReports; language: Language; namesInAppLanguage: boolean; fullContext: boolean; sidebar: Sidebar; features: FeatureSettings; gitSeen: boolean; smartOrder: boolean; fallback: FallbackSettings; favorites: Favorite[]; timeZone: string | null; doneWindow: DoneWindow };
+export type Settings = { providerAccountOrder?: Record<string, string[]>; providerEmails?: Record<string, string>; name: string; onboardedAt: number | null; use: { provider: string; model: string } | null; mcp: McpSettings; keepAwake: boolean; awakeServer: boolean; awakeComputerUse: boolean; place: string | null; onlyMine: boolean; macAuto: boolean; sameTask: boolean; quietFyi: boolean; workingChip: boolean; bringToFront: boolean; routeMode: RouteMode; bots: boolean; githubStar: GithubStar; appsBoxClosed: boolean; voice: boolean; bugOffers: boolean; useMac: UseMac; macTasks: number | null; memory: MemoryMode; careRepair: boolean; careReports: CareReports; language: Language; namesInAppLanguage: boolean; fullContext: boolean; sidebar: Sidebar; features: FeatureSettings; gitSeen: boolean; smartOrder: boolean; fallback: FallbackSettings; favorites: Favorite[]; timeZone: string | null; doneWindow: DoneWindow };
 
 const FILE = path.join(DATA_DIR, 'settings.json');
 
